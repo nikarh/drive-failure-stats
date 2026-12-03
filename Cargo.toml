@@ -1,0 +1,62 @@
+[package]
+name = "drive-failure-stats"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Backblaze's Drive Stats aggregated into one JSON file: failure rates per drive model and per range of generic SMART measures"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/nikarh/drive-failure-stats"
+readme = "README.md"
+keywords = ["smart", "backblaze", "disk", "failure", "statistics"]
+categories = ["command-line-utilities", "hardware-support"]
+
+[dependencies]
+csv = "1.4.0"
+pico-args = "0.5.0"
+rayon = "1.12.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha1 = "0.11.0"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+complexity = { level = "deny", priority = -1 }
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+perf = { level = "deny", priority = -1 }
+style = { level = "deny", priority = -1 }
+similar_names = "allow"
+struct_field_names = "allow"
+match_bool = "allow"
+missing_errors_doc = "allow"
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+undocumented_unsafe_blocks = "deny"
+# Duplicate transitive versions are tracked (with reasons) in deny.toml instead.
+multiple_crate_versions = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# The build reads hundreds of gigabytes of CSV: optimize the dependencies (csv, zip) in dev builds too.
+[profile.dev.package.csv-core]
+opt-level = 3
+
+[profile.release]
+strip = true
+panic = "abort"

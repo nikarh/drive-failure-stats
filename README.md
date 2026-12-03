@@ -1,0 +1,179 @@
+# drive-failure-stats
+
+[Backblaze](https://www.backblaze.com/cloud-storage/resources/hard-drive-test-data) publishes a CSV a day of every
+drive in its data centres since 2013: model, serial number, SMART values, and whether the drive failed that day.
+drive-failure-stats downloads those archives once into a cache and adds them up into one small JSON file:
+
+- **per drive model:** drive days and failures, so the annualized failure rate;
+- **per range of generic SMART measures** (pending sectors, reallocated sectors, command timeouts, age,
+  temperature, ...): how many drive days were spent there and how many drives failed there, per model and across
+  all models;
+- **before a failure:** what the failed drives showed (media errors, interface errors, mechanical trouble, or
+  nothing).
+
+The JSON is meant for [Spindle](https://github.com/nikarh/spindle), which shows the numbers for each disk next
+to its own values. It is released here as a GitHub release, once a quarter.
+
+## Usage
+
+```sh
+drive-failure-stats                 # download what's missing, then build drive-failure-stats.json
+drive-failure-stats fetch           # only download
+drive-failure-stats build           # only build, from the cache (no network)
+```
+
+| Option | Default | |
+|---|---|---|
+| `--cache <dir>` | `$XDG_CACHE_HOME/drive-failure-stats` | The archives. |
+| `--out <file>` | `drive-failure-stats.json` | The JSON. |
+| `--report <file>` | none | A Markdown report of each measure's spread per model, for checking the decoding. |
+| `--archives <names>` | all published | Only these, e.g. `data_2015,data_Q3_2026`. |
+| `--recheck` | off | Ask the server whether cached archives changed, and download changed ones again. |
+| `--verify` | off | Hash cached archives again and compare with what was verified. |
+| `--jobs <n>` | cores, at most 8 | Days read at once (about 80 MB of memory each). |
+| `--min-drive-days <n>` | `10000` | Models with fewer drive days are left out of `models`. |
+| `--pretty` | off | Indented JSON. |
+
+### What it downloads, and when
+
+The archives are a zip a year for 2013-2015, then one a quarter, at
+`https://f001.backblazeb2.com/file/Backblaze-Hard-Drive-Data/`. All of them up to Q3 2026 are 37 GB (272 GB of
+CSV inside); a quarter adds 1.3-2.1 GB. The CSVs are read straight from the zips, never unpacked.
+
+- An archive is downloaded only if the cache doesn't have it. Downloads run one at a time and resume where they
+  stopped.
+- After a download, the archive is checked against the SHA-1 Backblaze's storage reports for it. When it reports
+  none, every file in the zip is read and its CRC-32 checked. The result is recorded next to the archive
+  (`<name>.zip.verified`).
+- A cached archive with a matching record (same size and modification time) is used without contacting
+  Backblaze. The only requests on a run with everything cached are for the quarters not published yet (one `HEAD`
+  each).
+- `--recheck` asks about every cached archive (one `HEAD` each) and downloads one again only if Backblaze
+  replaced it. `--verify` hashes the cache again, without the network.
+
+Building from the full cache takes several minutes on 8 cores.
+
+## The JSON
+
+An excerpt of a build of two archives (2013 and Q3 2026):
+
+```json
+{
+  "format": 1,
+  "source": {
+    "attribution": "Source: Backblaze Drive Stats (...), aggregated by drive-failure-stats.",
+    "first_day": "2013-04-10", "last_day": "2026-09-30", "days": 358,
+    "archives": [{ "name": "data_2013", "size": 80983520, "sha1": "acdc6720…" }]
+  },
+  "measures": {
+    "pending_sectors": { "attribute": 197, "group": "media", "unit": "sectors", "bounds": [0, 1, 8, 64, 512] }
+  },
+  "pooled": { "hdd": { "…": "the same as a model" }, "ssd": { "…": "…" } },
+  "models": {
+    "WUH722222ALE6L4": {
+      "names": ["WDC WUH722222ALE6L4"],
+      "ssd": false,
+      "capacity_bytes": 22000969973760,
+      "drives": 50432, "drive_days": 4452162, "failures": 33,
+      "first_day": "2026-07-01", "last_day": "2026-09-30",
+      "measures": {
+        "pending_sectors": [[4437116, 6, 50314], [0, 0, 0], [11272, 3, 241], [3037, 7, 96], [737, 17, 38]]
+      },
+      "before_failure": {
+        "failures": 33, "no_smart": 0,
+        "present": { "media": 28, "interface": 0, "mechanical": 3, "none": 5 },
+        "with_history": 25,
+        "rose": { "media": 21, "interface": 0, "mechanical": 2, "none": 4 }
+      }
+    }
+  }
+}
+```
+
+- **`models`** are keyed by model number (below). `names` are how Backblaze wrote it.
+- **`measures`**, per measure, has one entry per range (`bounds` are each range's lower bound, in the measure's
+  unit): `[drive days, failures, drives]`. Drive days are days a drive spent in the range; failures are drives
+  that failed while in it; drives are the drives that were in it at least once. The annualized failure rate of a
+  range is `failures / drive days × 365`. A measure a model never reported is left out.
+- **`pooled`**: the same for all hard disks (`hdd`) and all SSDs (`ssd`), every model included. It's the answer
+  for a model Backblaze doesn't run.
+- **`before_failure`**, of the drives that failed:
+  - `no_smart`: had no media, interface or mechanical values at all on their last day;
+  - `present`: had a value above zero in the group on their last day (`none`: in no group);
+  - `rose`: of the `with_history` ones (values from at least 30 days before are known), had a value rise since
+    then.
+- Counts are raw: the reader decides how few drive days are too few to say anything.
+
+### Model keys
+
+A model is matched on its model number: upper case, `_` read as a space, without a leading vendor word (`WDC`,
+`WD`, `HGST`, `HITACHI`, `TOSHIBA`, `SEAGATE`, `SAMSUNG`, `MICRON`, `CRUCIAL`, `INTEL`), and without a `-xxxx`
+suffix on the last word. So smartctl's `ST12000NM0008-2H3101` and Backblaze's `ST12000NM0008` are both
+`ST12000NM0008`, and `WDC WUH722222ALE6L4` is `WUH722222ALE6L4`.
+
+### Measures
+
+Each measure is an ATA attribute's raw value, decoded so it means the same for every vendor. A reader must decode
+its own drive's values the same way before looking them up.
+
+| Measure | Attribute | Group | Decoding |
+|---|---|---|---|
+| `reallocated_sectors` | 5 | media | low 32 bits |
+| `reallocation_events` | 196 | media | low 32 bits |
+| `pending_sectors` | 197 | media | low 32 bits |
+| `uncorrectable_sectors` | 198 | media | low 32 bits |
+| `reported_uncorrectable` | 187 | media | low 32 bits |
+| `end_to_end_errors` | 184 | media | low 32 bits |
+| `read_errors` | 1 | media | Seagate hard disks (`ST` + digit): bits 32-47 (the low 32 bits count operations). Others: low 16 bits (WD and HGST pack other fields above). |
+| `seek_errors` | 7 | mechanical | as `read_errors` |
+| `spin_retries` | 10 | mechanical | low 16 bits |
+| `high_fly_writes` | 189 | mechanical | low 32 bits |
+| `command_timeouts` | 188 | interface | a value above 16 bits with nothing above bit 47 is three 16-bit counters (Seagate, WD): the low 16 bits. Else low 32 bits. |
+| `crc_errors` | 199 | interface | low 32 bits |
+| `power_on_hours` | 9 | usage | low 32 bits; above 25 years is another unit and left out. Seagate hard disks: the larger of 9 and 240 (head-flying hours), since 9 restarts from zero on some firmware after about 78,000 hours. |
+| `temperature` | 194 | usage | the low byte, °C; outside 1-99 is left out |
+| `load_cycles` | 193 | usage | low 32 bits |
+| `start_stops` | 4 | usage | low 32 bits |
+| `power_cycles` | 12 | usage | low 32 bits |
+
+Ranges: the error counts are `0`, `1-7`, `8-63`, `64-511` and `512+`. Power-on hours are in years (0-1, 1-2, …,
+8-10, 10+). Temperature, load cycles, start/stops and power cycles have ranges of their own (see `bounds`).
+
+A drive's power-on hours are left out from the first day they are fewer than the time the drive has been in the
+data (some firmware reports hours since a reset, or in another unit).
+
+### What the numbers are and aren't
+
+- **A failure is Backblaze's**: the `failure` column is 1 on a drive's last day in service when it was removed for
+  failing. That includes drives that stopped working and drives Backblaze replaced because their SMART values or
+  its storage system's errors crossed its limits. No cause is recorded. So high counts of reallocated or pending
+  sectors partly predict failure because Backblaze acts on them.
+- **The fleet** is mostly large enterprise hard disks spinning all the time in data centres. Desktop and NAS
+  models are few; SSDs are boot drives; there are no NVMe drives.
+- Rows of a drive after the day it failed are ignored.
+
+## Releases
+
+Each release is the data up to a quarter, tagged `data-<year>-q<quarter>`, with `drive-failure-stats.json`, its
+SHA-256 and `report.md`. The newest is always at
+`https://github.com/nikarh/drive-failure-stats/releases/latest/download/drive-failure-stats.json`.
+
+To make one (`mise run release`): on a clean, pushed `main`, `scripts/release.sh` downloads what's missing,
+builds the JSON and the report, and creates the release with `gh`. It refuses when the newest quarter is released
+already. Backblaze publishes a quarter a month or two after it ends.
+
+## Development
+
+[mise](https://mise.jdx.dev) installs the tools and runs the tasks:
+
+- `mise run check`: formatting, clippy, tests, cargo-deny.
+- `mise run data`: the JSON and the report in `out/`, from the cache (downloading what's missing).
+- `mise run release`: see above.
+
+## License
+
+The code: MIT OR Apache-2.0, at your option.
+
+The data in the releases is derived from Backblaze's Drive Stats. Backblaze asks that it be cited as the source,
+that users take responsibility for how they use it, and that the data itself is never sold. Derivative works may
+be sold.
