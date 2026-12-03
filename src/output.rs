@@ -6,14 +6,24 @@ use std::fmt::Write as _;
 use serde::Serialize;
 
 use crate::dates;
+use crate::day::RAW_BUCKETS;
 use crate::measures::{self, Group, NONE};
-use crate::stats::{Aggregate, Before, ModelInfo, SIGNS, Stats};
+use crate::stats::{Aggregate, Before, ModelInfo, SIGNS, Stats, UNKNOWN_YEAR};
 
 /// The version of the JSON's shape.
 pub const FORMAT: u32 = 1;
 
-pub const ATTRIBUTION: &str = "Source: Backblaze Drive Stats \
-    (https://www.backblaze.com/cloud-storage/resources/hard-drive-test-data), aggregated by drive-failure-stats.";
+pub const SOURCE_URL: &str =
+    "https://www.backblaze.com/cloud-storage/resources/hard-drive-test-data";
+
+pub const ATTRIBUTION: &str = "Data source: Backblaze Drive Stats \
+    (https://www.backblaze.com/cloud-storage/resources/hard-drive-test-data). Aggregated by drive-failure-stats, \
+    which is not affiliated with or endorsed by Backblaze.";
+
+pub const TERMS: &str = "This file is derived from Backblaze's Drive Stats data and Backblaze's conditions for it \
+    apply: cite Backblaze as the source if you use the data; you are solely responsible for how you use it; the \
+    data itself may not be sold (derivative works may be). See \
+    https://www.backblaze.com/cloud-storage/resources/hard-drive-test-data#howYouCanUseTheData";
 
 #[derive(Serialize)]
 pub struct Output {
@@ -28,7 +38,10 @@ pub struct Output {
 
 #[derive(Serialize)]
 pub struct Source {
+    pub name: &'static str,
+    pub url: &'static str,
     pub attribution: &'static str,
+    pub terms: &'static str,
     pub first_day: String,
     pub last_day: String,
     pub days: usize,
@@ -44,7 +57,8 @@ pub struct ArchiveOut {
 
 #[derive(Serialize)]
 pub struct MeasureInfo {
-    pub attribute: u8,
+    /// The ATA attributes it is decoded from.
+    pub attributes: &'static [u8],
     pub group: Group,
     pub unit: &'static str,
     /// The lower bound of each range.
@@ -90,6 +104,19 @@ pub struct ModelOut {
     pub capacity_bytes: u64,
     #[serde(flatten)]
     pub stats: StatsOut,
+    /// By the year the drives went into service (`unknown`: no power-on hours): [drives, drive days, failures].
+    pub cohorts: BTreeMap<String, [u64; 3]>,
+    /// Every attribute the model reported, by number, as Backblaze recorded it.
+    pub attributes: BTreeMap<u8, AttributeOut>,
+}
+
+/// One attribute's drive days and failures by value: `[bucket, drive days, failures]`, empty buckets left out.
+#[derive(Serialize)]
+pub struct AttributeOut {
+    /// Raw values in powers of two: bucket 0 is 0, bucket k is 2^(k-1) to 2^k - 1.
+    pub raw: Vec<[u64; 3]>,
+    /// The vendor's normalized value (1-253) in tens: bucket k is 10k to 10k + 9.
+    pub normalized: Vec<[u64; 3]>,
 }
 
 fn signs(counts: [u64; 3], none: u64) -> Signs {
@@ -152,11 +179,44 @@ fn model(info: &ModelInfo) -> ModelOut {
         .filter(|&(&c, _)| c > 0)
         .max_by_key(|&(&c, &n)| (n, c))
         .map_or(0, |(&c, _)| c);
+    let buckets = |slots: &[[u64; 2]]| -> Vec<[u64; 3]> {
+        (0u64..)
+            .zip(slots)
+            .filter(|(_, c)| c[0] > 0)
+            .map(|(bucket, c)| [bucket, c[0], c[1]])
+            .collect()
+    };
     ModelOut {
         names: info.names.iter().cloned().collect(),
         ssd: info.ssd,
         capacity_bytes,
         stats: stats(&info.stats),
+        cohorts: info
+            .cohorts
+            .iter()
+            .map(|(&year, c)| {
+                let key = if year == UNKNOWN_YEAR {
+                    "unknown".to_owned()
+                } else {
+                    year.to_string()
+                };
+                (key, [c.drives, c.drive_days, c.failures])
+            })
+            .collect(),
+        attributes: info
+            .attributes
+            .iter()
+            .map(|(&attribute, slots)| {
+                let (raw, normalized) = slots.split_at(RAW_BUCKETS.min(slots.len()));
+                (
+                    attribute,
+                    AttributeOut {
+                        raw: buckets(raw),
+                        normalized: buckets(normalized),
+                    },
+                )
+            })
+            .collect(),
     }
 }
 
@@ -175,7 +235,10 @@ pub fn build(agg: &Aggregate, archives: Vec<ArchiveOut>, min_drive_days: u64) ->
     Output {
         format: FORMAT,
         source: Source {
+            name: "Backblaze Drive Stats",
+            url: SOURCE_URL,
             attribution: ATTRIBUTION,
+            terms: TERMS,
             first_day: if first == i64::MAX {
                 String::new()
             } else {
@@ -193,7 +256,7 @@ pub fn build(agg: &Aggregate, archives: Vec<ArchiveOut>, min_drive_days: u64) ->
             .iter()
             .map(|m| {
                 let info = MeasureInfo {
-                    attribute: m.attribute,
+                    attributes: m.attributes,
                     group: m.group,
                     unit: m.unit,
                     bounds: m.bounds,
@@ -242,13 +305,37 @@ pub fn report(agg: &Aggregate, min_drive_days: u64) -> String {
     for (info, per_measure) in models {
         let _ = write!(
             out,
-            "\n## {}\n\n{} drives, {} drive days, {} failures, {} drive days without plausible power-on hours, names: {}\n\n| measure | drives | p50 | p90 | p99 | max |\n|---|---|---|---|---|---|\n",
+            "\n## {}\n\n{} drives, {} drive days, {} failures, {} drive days without plausible power-on hours, names: {}\n\n",
             info.key,
             info.stats.drives,
             info.stats.drive_days,
             info.stats.failures,
             info.implausible_hours,
             info.names.iter().cloned().collect::<Vec<_>>().join(", ")
+        );
+        let cohorts: Vec<String> = info
+            .cohorts
+            .iter()
+            .filter(|(_, c)| c.drive_days > 0)
+            .map(|(&year, c)| {
+                let year = if year == UNKNOWN_YEAR {
+                    "unknown".to_owned()
+                } else {
+                    year.to_string()
+                };
+                #[expect(clippy::cast_precision_loss, reason = "a rate for reading")]
+                let afr = c.failures as f64 / c.drive_days as f64 * 365.0 * 100.0;
+                format!("{year}: {} drives, {afr:.2}%", c.drives)
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "Annualized failure rate by year in service: {}\n",
+            cohorts.join("; ")
+        );
+        let _ = writeln!(
+            out,
+            "| measure | drives | p50 | p90 | p99 | max |\n|---|---|---|---|---|---|"
         );
         for (m, v) in measures::ALL.iter().zip(per_measure.iter_mut()) {
             if v.is_empty() {
@@ -282,6 +369,8 @@ mod tests {
         let mut values = [NONE; measures::N];
         values[2] = 3;
         let day = Day {
+            attributes: Vec::new(),
+            counts: vec![Vec::new()],
             day: dates::parse("2026-09-30").unwrap(),
             models: vec!["WDC TESTMODEL1".into()],
             rows: vec![Row {
@@ -305,7 +394,12 @@ mod tests {
         );
         assert_eq!(model["before_failure"]["present"]["media"], 1);
         assert_eq!(json["source"]["last_day"], "2026-09-30");
-        assert_eq!(json["measures"]["power_on_hours"]["attribute"], 9);
+        assert_eq!(
+            json["measures"]["power_on_hours"]["attributes"],
+            serde_json::json!([9, 240])
+        );
+        assert_eq!(model["cohorts"]["unknown"], serde_json::json!([1, 1, 1]));
+        assert_eq!(model["attributes"], serde_json::json!({}));
         assert_eq!(json["pooled"]["ssd"]["drive_days"], 0);
         assert!(build(&agg, Vec::new(), 2).models.is_empty());
         assert!(report(&agg, 1).contains("## TESTMODEL1"));

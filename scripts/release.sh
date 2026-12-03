@@ -26,6 +26,7 @@ if gh release view "${tag}" >/dev/null 2>&1; then
   echo "${tag} is released already: nothing newer from Backblaze" >&2
   exit 1
 fi
+cp NOTICE.md out/NOTICE.md
 (cd out && sha256sum drive-failure-stats.json > drive-failure-stats.json.sha256)
 
 {
@@ -38,11 +39,13 @@ fi
   echo
   echo "\`report.md\` shows how each measure is spread per model, to check the decoding."
   echo
-  echo "Source: Backblaze Drive Stats (https://www.backblaze.com/cloud-storage/resources/hard-drive-test-data)."
-  echo "The data is Backblaze's, free to use when Backblaze is cited as the source; it may not be sold."
+  echo "Data source: Backblaze Drive Stats (https://www.backblaze.com/cloud-storage/resources/hard-drive-test-data)."
+  echo "Backblaze's conditions apply to these files: cite Backblaze as the source if you use the data; you are solely"
+  echo "responsible for how you use it; the data itself may not be sold. See NOTICE.md. This project is not affiliated"
+  echo "with or endorsed by Backblaze."
 } > out/notes.md
 
 gh release create "${tag}" "${draft[@]}" --target "$(git rev-parse HEAD)" \
   --title "Drive stats to ${last_day}" --notes-file out/notes.md \
-  "${json}" out/drive-failure-stats.json.sha256 out/report.md
+  "${json}" out/drive-failure-stats.json.sha256 out/report.md out/NOTICE.md
 echo "released ${tag}"

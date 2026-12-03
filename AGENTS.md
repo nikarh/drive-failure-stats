@@ -27,3 +27,5 @@ Commit messages, code, tests and docs describe changes in general terms. Test fi
   parallel, and never build the data in CI.
 - When changing a decoding, build with `--report` and look at the spreads: a mistake shows as healthy drives with
   thousands of errors, or ages in the millions of hours.
+- The data's attribution is part of every release: `source` in the JSON, `NOTICE.md`, and the release notes.
+  Keep Backblaze's conditions intact when changing any of them.

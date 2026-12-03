@@ -8,6 +8,10 @@ drive-failure-stats downloads those archives once into a cache and adds them up 
 - **per range of generic SMART measures** (pending sectors, reallocated sectors, command timeouts, age,
   temperature, ...): how many drive days were spent there and how many drives failed there, per model and across
   all models;
+- **per year of service:** drives of one model bought in different years are different batches, and can fail at
+  different rates;
+- **per attribute of each model:** every SMART attribute the model reports, rare and vendor-specific ones
+  included (ECC operations, helium, load friction, ...), by raw value and by the vendor's normalized value;
 - **before a failure:** what the failed drives showed (media errors, interface errors, mechanical trouble, or
   nothing).
 
@@ -31,7 +35,7 @@ drive-failure-stats build           # only build, from the cache (no network)
 | `--recheck` | off | Ask the server whether cached archives changed, and download changed ones again. |
 | `--verify` | off | Hash cached archives again and compare with what was verified. |
 | `--jobs <n>` | cores, at most 8 | Days read at once (about 80 MB of memory each). |
-| `--min-drive-days <n>` | `10000` | Models with fewer drive days are left out of `models`. |
+| `--min-drive-days <n>` | `1000` | Models with fewer drive days (about 3 drive-years) are left out of `models`. |
 | `--pretty` | off | Indented JSON. |
 
 ### What it downloads, and when
@@ -61,12 +65,15 @@ An excerpt of a build of two archives (2013 and Q3 2026):
 {
   "format": 1,
   "source": {
-    "attribution": "Source: Backblaze Drive Stats (...), aggregated by drive-failure-stats.",
+    "name": "Backblaze Drive Stats",
+    "url": "https://www.backblaze.com/cloud-storage/resources/hard-drive-test-data",
+    "attribution": "Data source: Backblaze Drive Stats (…). Aggregated by drive-failure-stats, which is not …",
+    "terms": "This file is derived from Backblaze's Drive Stats data and Backblaze's conditions for it apply: …",
     "first_day": "2013-04-10", "last_day": "2026-09-30", "days": 358,
     "archives": [{ "name": "data_2013", "size": 80983520, "sha1": "acdc6720…" }]
   },
   "measures": {
-    "pending_sectors": { "attribute": 197, "group": "media", "unit": "sectors", "bounds": [0, 1, 8, 64, 512] }
+    "pending_sectors": { "attributes": [197], "group": "media", "unit": "sectors", "bounds": [0, 1, 8, 64, 512] }
   },
   "pooled": { "hdd": { "…": "the same as a model" }, "ssd": { "…": "…" } },
   "models": {
@@ -84,6 +91,16 @@ An excerpt of a build of two archives (2013 and Q3 2026):
         "present": { "media": 28, "interface": 0, "mechanical": 3, "none": 5 },
         "with_history": 25,
         "rose": { "media": 21, "interface": 0, "mechanical": 2, "none": 4 }
+      },
+      "cohorts": {
+        "2023": [2370, 217381, 4], "2024": [27434, 2516814, 14], "2025": [14484, 1331524, 11], "2026": [6144, 386443, 4]
+      },
+      "attributes": {
+        "5": {
+          "raw": [[0, 4430299, 23], [1, 7373, 3], [2, 4811, 0], [3, 3646, 2], [4, 2118, 0], [5, 1536, 1], "…"],
+          "normalized": [[0, 29, 1], [9, 124, 3], [10, 4451987, 29], "…"]
+        },
+        "22": { "raw": [[23, 4452162, 33]], "normalized": [[10, 4452162, 33]] }
       }
     }
   }
@@ -102,6 +119,15 @@ An excerpt of a build of two archives (2013 and Q3 2026):
   - `present`: had a value above zero in the group on their last day (`none`: in no group);
   - `rose`: of the `with_history` ones (values from at least 30 days before are known), had a value rise since
     then.
+- **`cohorts`**: by the year the drives went into service, `[drives, drive days, failures]`. The year is the day a
+  drive is first seen less its power-on hours, so it also places drives that were already running when the data
+  starts. `unknown`: no power-on hours when first seen. Backblaze's data has no manufacturing date, so the year of
+  service stands in for the batch: drives bought together are usually made together.
+- **`attributes`**: every attribute the model reported, by number, as Backblaze recorded it, with no decoding.
+  `raw` counts raw values in powers of two (bucket 0 is 0, bucket k is 2^(k-1) to 2^k - 1); `normalized` counts the
+  vendor's own 1-253 scale in tens (bucket k is 10k to 10k + 9). Each is `[bucket, drive days, failures]`, empty
+  buckets left out. These are per model only: the same attribute means different things for different vendors.
+  The measures above are the comparable, decoded subset.
 - Counts are raw: the reader decides how few drive days are too few to say anything.
 
 ### Model keys
@@ -128,16 +154,26 @@ its own drive's values the same way before looking them up.
 | `seek_errors` | 7 | mechanical | as `read_errors` |
 | `spin_retries` | 10 | mechanical | low 16 bits |
 | `high_fly_writes` | 189 | mechanical | low 32 bits |
+| `helium_percent` | 22 | mechanical | low 16 bits, a percentage (WD and HGST repeat it above); above 100 is left out |
 | `command_timeouts` | 188 | interface | a value above 16 bits with nothing above bit 47 is three 16-bit counters (Seagate, WD): the low 16 bits. Else low 32 bits. |
 | `crc_errors` | 199 | interface | low 32 bits |
-| `power_on_hours` | 9 | usage | low 32 bits; above 25 years is another unit and left out. Seagate hard disks: the larger of 9 and 240 (head-flying hours), since 9 restarts from zero on some firmware after about 78,000 hours. |
+| `power_on_hours` | 9, 240 | usage | low 32 bits; above 25 years is another unit and left out. Seagate hard disks: the larger of 9 and 240 (head-flying hours), since 9 restarts from zero on some firmware after about 78,000 hours. |
 | `temperature` | 194 | usage | the low byte, °C; outside 1-99 is left out |
 | `load_cycles` | 193 | usage | low 32 bits |
 | `start_stops` | 4 | usage | low 32 bits |
 | `power_cycles` | 12 | usage | low 32 bits |
+| `power_off_retracts` | 192 | usage | low 32 bits |
+| `written_tb` | 241 | usage | 512-byte sectors in the low 48 bits, in whole TB. Hard disks only: SSDs count in units of their own. |
+| `read_tb` | 242 | usage | as `written_tb` |
+| `workload_tb_per_year` | 241, 242, 9 | usage | (`written_tb` + `read_tb`) / years of `power_on_hours`, from half a year on |
 
 Ranges: the error counts are `0`, `1-7`, `8-63`, `64-511` and `512+`. Power-on hours are in years (0-1, 1-2, …,
-8-10, 10+). Temperature, load cycles, start/stops and power cycles have ranges of their own (see `bounds`).
+8-10, 10+). The other measures have ranges of their own (see `bounds`).
+
+Attributes that mean something different per vendor, or that only one vendor reports, aren't in this table but are
+in each model's `attributes`: for example Seagate's ECC operations (195, which counts operations, not errors),
+Toshiba's load friction and disk shift (224, 220), spin-up time (3, in each vendor's units), and SSD wear
+indicators.
 
 A drive's power-on hours are left out from the first day they are fewer than the time the drive has been in the
 data (some firmware reports hours since a reset, or in another unit).
@@ -170,10 +206,18 @@ already. Backblaze publishes a quarter a month or two after it ends.
 - `mise run data`: the JSON and the report in `out/`, from the cache (downloading what's missing).
 - `mise run release`: see above.
 
-## License
+## License and attribution
 
-The code: MIT OR Apache-2.0, at your option.
+The code is licensed under MIT OR Apache-2.0, at your option. That covers the code only.
 
-The data in the releases is derived from Backblaze's Drive Stats. Backblaze asks that it be cited as the source,
-that users take responsibility for how they use it, and that the data itself is never sold. Derivative works may
-be sold.
+The data in the releases is derived from [Backblaze Drive Stats](https://www.backblaze.com/cloud-storage/resources/hard-drive-test-data),
+and Backblaze's conditions for that data apply to it
+([how you can use the data](https://www.backblaze.com/cloud-storage/resources/hard-drive-test-data#howYouCanUseTheData)):
+
+1. cite Backblaze as the source if you use the data;
+2. you are solely responsible for how you use the data;
+3. you may sell derivative works based on the data, but not the data itself.
+
+Each release carries `NOTICE.md` with these conditions, and the JSON names its source and terms in `source`. Anything
+that shows numbers from it should credit Backblaze Drive Stats as their source. This project is not affiliated with
+or endorsed by Backblaze.

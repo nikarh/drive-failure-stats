@@ -39,7 +39,7 @@ Options:
   --recheck               fetch: ask the server whether cached archives changed, and download changed ones
   --verify                fetch: hash cached archives again and compare with what was verified
   --jobs <n>              Days read at once [default: the number of cores, at most 8]
-  --min-drive-days <n>    Models with fewer drive days are left out [default: 10000]
+  --min-drive-days <n>    Models with fewer drive days are left out [default: 1000]
   --pretty                Indented JSON
   -h, --help              This help
 
@@ -123,7 +123,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         min_drive_days: args
             .opt_value_from_str("--min-drive-days")
             .map_err(e)?
-            .unwrap_or(10_000),
+            .unwrap_or(1000),
         pretty: args.contains("--pretty"),
     };
     let rest = args.finish();
