@@ -29,7 +29,6 @@ exceptions = [{ allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" }]
 [bans]
 multiple-versions = "deny"
 skip = [
-  { crate = "getrandom@0.2.17", reason = "ring (rustls, for ureq) is on 0.2, zip on 0.4" },
   { crate = "syn@2.0.119", reason = "tracing-attributes and zeroize_derive still use syn 2 (build time only)" },
 ]
 # Lint level for when a crate version requirement is `*`
