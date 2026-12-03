@@ -3,8 +3,18 @@
 use std::collections::HashMap;
 use std::io::Read;
 
-use crate::measures::{self, NONE};
+use crate::measures::{self, Kind, NONE};
 use crate::model;
+
+/// Raw values are counted in powers of two: bucket 0 is 0, bucket k is 2^(k-1) to 2^k - 1.
+pub const RAW_BUCKETS: usize = 65;
+/// Normalized values (the vendor's own 1-253 scale) in tens: bucket k is 10k to 10k + 9.
+pub const NORMALIZED_BUCKETS: usize = 26;
+/// Counts of one attribute: the raw buckets, then the normalized ones.
+pub const ATTRIBUTE_SLOTS: usize = RAW_BUCKETS + NORMALIZED_BUCKETS;
+
+/// [drive days, failures].
+pub type Count = [u32; 2];
 
 /// A drive on one day.
 pub struct Row {
@@ -22,6 +32,10 @@ pub struct Day {
     /// The model names of the day (cleaned), indexed by [`Row::model`].
     pub models: Vec<String>,
     pub rows: Vec<Row>,
+    /// The attributes the day's CSV has columns for.
+    pub attributes: Vec<u8>,
+    /// Per model, per attribute of [`Day::attributes`]: [`ATTRIBUTE_SLOTS`] counts.
+    pub counts: Vec<Vec<Count>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -47,34 +61,97 @@ fn number(field: &[u8]) -> Option<u64> {
     (f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f < 1.8e19).then_some(f as u64)
 }
 
+/// The raw bucket of a value.
+#[must_use]
+pub fn raw_bucket(raw: u64) -> usize {
+    raw.bit_width() as usize
+}
+
+/// The normalized bucket of a value.
+#[must_use]
+pub fn normalized_bucket(value: u64) -> usize {
+    usize::try_from(value / 10).map_or(NORMALIZED_BUCKETS - 1, |b| b.min(NORMALIZED_BUCKETS - 1))
+}
+
+struct Columns {
+    serial: usize,
+    model: usize,
+    failure: usize,
+    capacity: Option<usize>,
+    /// Per measure, its first attribute's raw column.
+    measures: Vec<Option<usize>>,
+    head_flying: Option<usize>,
+    /// Per attribute: (number, raw column, normalized column).
+    attributes: Vec<(u8, Option<usize>, Option<usize>)>,
+}
+
+fn columns(header: &csv::ByteRecord) -> Result<Columns, Error> {
+    let names: Vec<&[u8]> = header
+        .iter()
+        .map(|h| h.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(h).trim_ascii())
+        .collect();
+    let column = |name: &str| names.iter().position(|h| *h == name.as_bytes());
+    let mut attributes: Vec<(u8, Option<usize>, Option<usize>)> = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let Some(rest) = name.strip_prefix(b"smart_") else {
+            continue;
+        };
+        let Some(split) = rest.iter().position(|&b| b == b'_') else {
+            continue;
+        };
+        let (number, kind) = rest.split_at(split);
+        let Some(number) = std::str::from_utf8(number)
+            .ok()
+            .and_then(|n| n.parse::<u8>().ok())
+        else {
+            continue;
+        };
+        let at = if let Some(at) = attributes.iter().position(|a| a.0 == number) {
+            at
+        } else {
+            attributes.push((number, None, None));
+            attributes.len() - 1
+        };
+        if let Some(entry) = attributes.get_mut(at) {
+            match kind {
+                b"_raw" => entry.1 = Some(i),
+                b"_normalized" => entry.2 = Some(i),
+                _ => {}
+            }
+        }
+    }
+    attributes.sort_unstable_by_key(|a| a.0);
+    Ok(Columns {
+        serial: column("serial_number").ok_or(Error::Column("serial_number"))?,
+        model: column("model").ok_or(Error::Column("model"))?,
+        failure: column("failure").ok_or(Error::Column("failure"))?,
+        capacity: column("capacity_bytes"),
+        measures: measures::ALL
+            .iter()
+            .map(|m| {
+                m.attributes
+                    .first()
+                    .and_then(|a| column(&format!("smart_{a}_raw")))
+            })
+            .collect(),
+        head_flying: column("smart_240_raw"),
+        attributes,
+    })
+}
+
 /// Reads one day's CSV.
 pub fn read(reader: impl Read, day: i64) -> Result<Day, Error> {
     let mut csv = csv::ReaderBuilder::new().flexible(true).from_reader(reader);
-    let header = csv.byte_headers()?.clone();
-    let column = |name: &str| {
-        header.iter().position(|h| {
-            let h = h.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(h);
-            h.trim_ascii() == name.as_bytes()
-        })
-    };
-    let serial = column("serial_number").ok_or(Error::Column("serial_number"))?;
-    let model_col = column("model").ok_or(Error::Column("model"))?;
-    let failure = column("failure").ok_or(Error::Column("failure"))?;
-    let capacity = column("capacity_bytes");
-    // Seagate's head-flying hours: their attribute 9 restarts from zero on some firmware after about 78,000 hours.
-    let head_flying = column("smart_240_raw");
-    let attributes: Vec<Option<usize>> = measures::ALL
-        .iter()
-        .map(|m| column(&format!("smart_{}_raw", m.attribute)))
-        .collect();
+    let cols = columns(csv.byte_headers()?)?;
 
     let mut models: Vec<String> = Vec::new();
-    // Each model name's index, and whether it is a Seagate hard disk.
-    let mut index: HashMap<Vec<u8>, (u32, bool)> = HashMap::new();
+    let mut counts: Vec<Vec<Count>> = Vec::new();
+    // Each model name's index and kind.
+    let mut index: HashMap<Vec<u8>, (u32, Kind)> = HashMap::new();
     let mut rows = Vec::new();
     let mut record = csv::ByteRecord::new();
     while csv.read_byte_record(&mut record)? {
-        let (Some(s), Some(m)) = (record.get(serial), record.get(model_col)) else {
+        let (Some(s), Some(m)) = (record.get(cols.serial), record.get(cols.model)) else {
             continue;
         };
         let s = s.trim_ascii();
@@ -82,43 +159,85 @@ pub fn read(reader: impl Read, day: i64) -> Result<Day, Error> {
         if s.is_empty() || m.is_empty() {
             continue;
         }
-        let (model, is_seagate) = if let Some(&known) = index.get(m) {
+        let (model, kind) = if let Some(&known) = index.get(m) {
             known
         } else {
             let name = model::clean(&String::from_utf8_lossy(m));
-            let known = (
-                u32::try_from(models.len()).unwrap_or(u32::MAX),
-                model::seagate_hdd(&model::key(&name)),
-            );
+            let kind = Kind {
+                seagate_hdd: model::seagate_hdd(&model::key(&name)),
+                ssd: model::ssd(&name),
+            };
+            let known = (u32::try_from(models.len()).unwrap_or(u32::MAX), kind);
             models.push(name);
+            counts.push(vec![[0; 2]; cols.attributes.len() * ATTRIBUTE_SLOTS]);
             index.insert(m.to_vec(), known);
             known
         };
+        let failure = record.get(cols.failure).and_then(number) == Some(1);
         let mut values = [NONE; measures::N];
-        for ((value, measure), col) in values.iter_mut().zip(measures::ALL).zip(&attributes) {
+        for ((value, measure), col) in values.iter_mut().zip(measures::ALL).zip(&cols.measures) {
             if let Some(raw) = col.and_then(|c| record.get(c)).and_then(number) {
-                *value = measure.decode(raw, is_seagate);
+                *value = measure.decode(raw, kind);
             }
         }
-        if is_seagate
-            && let Some(flying) = head_flying.and_then(|c| record.get(c)).and_then(number)
+        if kind.seagate_hdd
+            && let Some(flying) = cols
+                .head_flying
+                .and_then(|c| record.get(c))
+                .and_then(number)
             && let Some(hours) = values.get_mut(measures::POWER_ON_HOURS)
         {
-            let flying = measures::seagate_power_on_hours(*hours, flying);
-            *hours = flying;
+            *hours = measures::seagate_power_on_hours(*hours, flying);
+        }
+        let get = |i: usize| values.get(i).copied().unwrap_or(NONE);
+        let workload = measures::workload(
+            get(measures::WRITTEN_TB),
+            get(measures::READ_TB),
+            get(measures::POWER_ON_HOURS),
+        );
+        if let Some(w) = values.get_mut(measures::WORKLOAD) {
+            *w = workload;
+        }
+        if let Some(model_counts) = counts.get_mut(model as usize) {
+            for (slots, &(_, raw, normalized)) in model_counts
+                .as_chunks_mut::<ATTRIBUTE_SLOTS>()
+                .0
+                .iter_mut()
+                .zip(&cols.attributes)
+            {
+                let mut add = |slot: usize| {
+                    if let Some(c) = slots.get_mut(slot) {
+                        c[0] += 1;
+                        c[1] += u32::from(failure);
+                    }
+                };
+                if let Some(v) = raw.and_then(|c| record.get(c)).and_then(number) {
+                    add(raw_bucket(v));
+                }
+                if let Some(v) = normalized.and_then(|c| record.get(c)).and_then(number) {
+                    add(RAW_BUCKETS + normalized_bucket(v));
+                }
+            }
         }
         rows.push(Row {
             serial: String::from_utf8_lossy(s).into(),
             model,
-            failure: record.get(failure).and_then(number) == Some(1),
-            capacity: capacity
+            failure,
+            capacity: cols
+                .capacity
                 .and_then(|c| record.get(c))
                 .and_then(number)
                 .unwrap_or(0),
             values,
         });
     }
-    Ok(Day { day, models, rows })
+    Ok(Day {
+        day,
+        models,
+        rows,
+        attributes: cols.attributes.iter().map(|a| a.0).collect(),
+        counts,
+    })
 }
 
 #[cfg(test)]
@@ -127,10 +246,10 @@ mod tests {
 
     #[test]
     fn reads_a_day() {
-        let csv = "\u{feff}date,serial_number,model,capacity_bytes,failure,smart_1_raw,smart_5_raw,smart_188_raw,smart_197_raw,smart_194_raw\n\
-            2026-09-30,TEST0001,ST12000NM0008,12000138625024,0,858993459200,0,12885098499,,36\n\
-            2026-09-30,TEST0002,WDC  WUH721414ALE6L4,14000519643136,1,12,8.0,,3,0\n\
-            2026-09-30,,WDC WUH721414ALE6L4,14000519643136,0,,,,,\n";
+        let csv = "\u{feff}date,serial_number,model,capacity_bytes,failure,smart_1_normalized,smart_1_raw,smart_5_raw,smart_9_raw,smart_188_raw,smart_197_raw,smart_194_raw,smart_240_raw,smart_241_raw,smart_242_raw\n\
+            2026-09-30,TEST0001,ST12000NM0008,12000138625024,0,83,858993459200,0,2739,12885098499,,36,80774,160475805144,700226741606\n\
+            2026-09-30,TEST0002,WDC  WUH721414ALE6L4,14000519643136,1,100,12,8.0,20000,,3,0,,,\n\
+            2026-09-30,,WDC WUH721414ALE6L4,14000519643136,0,,,,,,,,,,\n";
         let day = read(csv.as_bytes(), 7).unwrap();
         assert_eq!(day.day, 7);
         assert_eq!(day.models, ["ST12000NM0008", "WDC WUH721414ALE6L4"]);
@@ -146,11 +265,42 @@ mod tests {
         assert_eq!(v(a, "command_timeouts"), 3);
         assert_eq!(v(a, "pending_sectors"), NONE);
         assert_eq!(v(a, "temperature"), 36);
+        // Attribute 9 restarted: the head-flying hours count.
+        assert_eq!(v(a, "power_on_hours"), 80_774);
+        assert_eq!(v(a, "written_tb"), 82);
+        assert_eq!(v(a, "read_tb"), 358);
+        assert_eq!(v(a, "workload_tb_per_year"), (82 + 358) * 8766 / 80_774);
         assert_eq!(v(b, "read_errors"), 12);
         assert_eq!(v(b, "reallocated_sectors"), 8);
         assert_eq!(v(b, "pending_sectors"), 3);
         assert_eq!(v(b, "temperature"), NONE);
         assert_eq!(v(b, "spin_retries"), NONE);
+
+        // Every attribute is counted per model, raw and normalized.
+        assert_eq!(day.attributes, [1, 5, 9, 188, 194, 197, 240, 241, 242]);
+        let slot = |model: usize, attribute: u8, slot: usize| {
+            let at = day.attributes.iter().position(|&a| a == attribute).unwrap();
+            day.counts[model][at * ATTRIBUTE_SLOTS + slot]
+        };
+        assert_eq!(slot(0, 1, raw_bucket(858_993_459_200)), [1, 0]);
+        assert_eq!(slot(0, 1, RAW_BUCKETS + 8), [1, 0]);
+        assert_eq!(slot(1, 1, RAW_BUCKETS + 10), [1, 1]);
+        assert_eq!(slot(1, 197, raw_bucket(3)), [1, 1]);
+        assert_eq!(slot(1, 240, 0), [0, 0]);
+    }
+
+    #[test]
+    fn buckets() {
+        assert_eq!(raw_bucket(0), 0);
+        assert_eq!(raw_bucket(1), 1);
+        assert_eq!(raw_bucket(2), 2);
+        assert_eq!(raw_bucket(3), 2);
+        assert_eq!(raw_bucket(4), 3);
+        assert_eq!(raw_bucket(u64::MAX), 64);
+        assert_eq!(normalized_bucket(0), 0);
+        assert_eq!(normalized_bucket(100), 10);
+        assert_eq!(normalized_bucket(253), 25);
+        assert_eq!(normalized_bucket(1000), 25);
     }
 
     #[test]

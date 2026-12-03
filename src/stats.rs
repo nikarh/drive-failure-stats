@@ -4,7 +4,8 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::day::{Day, Row};
+use crate::dates;
+use crate::day::{ATTRIBUTE_SLOTS, Day, Row};
 use crate::measures::{self, Group, MAX_RANGES, N, NONE};
 use crate::model;
 
@@ -79,11 +80,34 @@ pub struct ModelInfo {
     pub stats: Stats,
     /// Drive days whose power-on hours were left out.
     pub implausible_hours: u64,
+    /// Per attribute: [drive days, failures] per raw and normalized bucket (see [`crate::day`]).
+    pub attributes: BTreeMap<u8, Vec<[u64; 2]>>,
+    /// Per year the drives went into service ([`UNKNOWN_YEAR`]: no power-on hours when first seen).
+    pub cohorts: BTreeMap<i64, Cohort>,
+}
+
+/// Drives that went into service in the same year.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Cohort {
+    pub drives: u64,
+    pub drive_days: u64,
+    pub failures: u64,
+}
+
+pub const UNKNOWN_YEAR: i64 = 0;
+
+/// The year a drive went into service: the day it is first seen, less its power-on hours.
+fn service_year(day: i64, hours: u32) -> i64 {
+    if hours == NONE {
+        return UNKNOWN_YEAR;
+    }
+    dates::civil_from_days(day - i64::from(hours) / 24).0
 }
 
 struct Drive {
     model: u32,
     failed: bool,
+    cohort: i64,
     first_day: i64,
     /// Its power-on hours were implausible once: they are left out from then on.
     bad_hours: bool,
@@ -102,6 +126,7 @@ impl Drive {
         Self {
             model,
             failed: false,
+            cohort: UNKNOWN_YEAR,
             first_day: day,
             bad_hours: false,
             seen: [0; N],
@@ -231,6 +256,8 @@ impl Aggregate {
                 capacities: BTreeMap::new(),
                 stats: Stats::default(),
                 implausible_hours: 0,
+                attributes: BTreeMap::new(),
+                cohorts: BTreeMap::new(),
             });
             u32::try_from(self.models.len() - 1).unwrap_or(u32::MAX)
         });
@@ -240,12 +267,39 @@ impl Aggregate {
         id
     }
 
+    /// Adds a day's attribute counts to its models'.
+    fn merge_attributes(&mut self, ids: &[u32], day: &Day) {
+        for (&id, counts) in ids.iter().zip(&day.counts) {
+            let Some(info) = self.models.get_mut(id as usize) else {
+                continue;
+            };
+            for (&attribute, slots) in day
+                .attributes
+                .iter()
+                .zip(counts.as_chunks::<ATTRIBUTE_SLOTS>().0.iter())
+            {
+                if slots.iter().all(|c| c[0] == 0) {
+                    continue;
+                }
+                let total = info
+                    .attributes
+                    .entry(attribute)
+                    .or_insert_with(|| vec![[0; 2]; ATTRIBUTE_SLOTS]);
+                for (t, c) in total.iter_mut().zip(slots) {
+                    t[0] += u64::from(c[0]);
+                    t[1] += u64::from(c[1]);
+                }
+            }
+        }
+    }
+
     /// Adds a day; days must come in order. A day seen before (in another archive) is skipped: false.
     pub fn add(&mut self, day: Day) -> bool {
         if !self.days.insert(day.day) {
             return false;
         }
         let ids: Vec<u32> = day.models.iter().map(|n| self.model_id(n)).collect();
+        self.merge_attributes(&ids, &day);
         let Self {
             models,
             pooled,
@@ -285,12 +339,30 @@ impl Aggregate {
             };
             if new {
                 *info.capacities.entry(row.capacity).or_default() += 1;
+                let hours = row
+                    .values
+                    .get(measures::POWER_ON_HOURS)
+                    .copied()
+                    .unwrap_or(NONE);
+                drive.cohort = service_year(day.day, hours);
             }
-            if let Some(hours) = row.values.get_mut(measures::POWER_ON_HOURS)
-                && *hours != NONE
-                && (drive.bad_hours || !plausible_hours(*hours, day.day - drive.first_day))
+            let cohort = info.cohorts.entry(drive.cohort).or_default();
+            cohort.drives += u64::from(new);
+            cohort.drive_days += 1;
+            cohort.failures += u64::from(row.failure);
+            let hours = row
+                .values
+                .get(measures::POWER_ON_HOURS)
+                .copied()
+                .unwrap_or(NONE);
+            if hours != NONE
+                && (drive.bad_hours || !plausible_hours(hours, day.day - drive.first_day))
             {
-                *hours = NONE;
+                for i in [measures::POWER_ON_HOURS, measures::WORKLOAD] {
+                    if let Some(v) = row.values.get_mut(i) {
+                        *v = NONE;
+                    }
+                }
                 drive.bad_hours = true;
                 *implausible_hours += 1;
                 info.implausible_hours += 1;
@@ -384,6 +456,12 @@ mod tests {
 
     fn day(day: i64, rows: Vec<Row>) -> Day {
         Day {
+            attributes: vec![5],
+            counts: vec![{
+                let mut c = vec![[0; 2]; ATTRIBUTE_SLOTS];
+                c[0] = [u32::try_from(rows.len()).unwrap(), 0];
+                c
+            }],
             day,
             models: vec!["WDC TESTMODEL1".into()],
             rows,
@@ -433,6 +511,17 @@ mod tests {
         assert_eq!(b.rose, [1, 0, 0]);
         assert_eq!((b.present_none, b.rose_none), (0, 0));
         assert_eq!(agg.pooled[0].drive_days, 79);
+        // Attribute counts add up over the days.
+        assert_eq!(info.attributes[&5][0], [79, 0]);
+        // No power-on hours: the service year is unknown.
+        assert_eq!(
+            info.cohorts[&UNKNOWN_YEAR],
+            Cohort {
+                drives: 2,
+                drive_days: 79,
+                failures: 1
+            }
+        );
         assert_eq!(agg.pooled[1].drive_days, 0);
     }
 
@@ -453,6 +542,22 @@ mod tests {
         assert_eq!(agg.models[0].implausible_hours, 3);
         let cells = &agg.models[0].stats.measures[poh];
         assert_eq!(cells[0].drive_days, 1);
+    }
+
+    #[test]
+    fn cohorts_by_service_year() {
+        let poh = index("power_on_hours");
+        let mut agg = Aggregate::new();
+        let first = dates::parse("2020-03-01").unwrap();
+        // Two years in service when first seen, and new.
+        for (serial, hours) in [("TEST0005", 2 * 8766), ("TEST0006", 10)] {
+            let mut r = row(serial, false, 0, 0);
+            r.values[poh] = hours;
+            agg.add(day(first + i64::from(hours == 10), vec![r]));
+        }
+        let cohorts = &agg.models[0].cohorts;
+        assert_eq!(cohorts.keys().copied().collect::<Vec<_>>(), [2018, 2020]);
+        assert_eq!(cohorts[&2018].drives, 1);
     }
 
     #[test]
