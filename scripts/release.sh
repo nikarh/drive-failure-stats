@@ -27,7 +27,13 @@ if gh release view "${tag}" >/dev/null 2>&1; then
   exit 1
 fi
 cp NOTICE.md out/NOTICE.md
-(cd out && sha256sum drive-failure-stats.json > drive-failure-stats.json.sha256)
+# Checksums, signed with the project's release key (its passphrase in the desktop's secret store).
+key=D148923F974FD343564F8B04785AAE915321A4F0
+(cd out && sha256sum drive-failure-stats.json report.md NOTICE.md > SHA256SUMS)
+secret-tool lookup service drive-failure-stats-release-gpg \
+  | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --local-user "${key}" \
+    --armor --detach-sign -o out/SHA256SUMS.asc out/SHA256SUMS
+gpg --verify out/SHA256SUMS.asc out/SHA256SUMS
 
 {
   echo "Backblaze Drive Stats from $(jq -r .source.first_day "${json}") to ${last_day}, aggregated by"
@@ -37,7 +43,8 @@ cp NOTICE.md out/NOTICE.md
   jq -r '"- \(.models | length) models with enough drive days"' "${json}"
   jq -r '"- Archives: \([.source.archives[].name] | join(", "))"' "${json}"
   echo
-  echo "\`report.md\` shows how each measure is spread per model, to check the decoding."
+  echo "\`report.md\` shows how each measure is spread per model, to check the decoding. \`SHA256SUMS\` is signed"
+  echo "with the release key D148923F974FD343564F8B04785AAE915321A4F0 (docs/signing-key.asc)."
   echo
   echo "Data source: Backblaze Drive Stats (https://www.backblaze.com/cloud-storage/resources/hard-drive-test-data)."
   echo "Backblaze's conditions apply to these files: cite Backblaze as the source if you use the data; you are solely"
@@ -47,5 +54,5 @@ cp NOTICE.md out/NOTICE.md
 
 gh release create "${tag}" "${draft[@]}" --target "$(git rev-parse HEAD)" \
   --title "Drive stats to ${last_day}" --notes-file out/notes.md \
-  "${json}" out/drive-failure-stats.json.sha256 out/report.md out/NOTICE.md
+  "${json}" out/report.md out/NOTICE.md out/SHA256SUMS out/SHA256SUMS.asc
 echo "released ${tag}"

@@ -28,7 +28,7 @@ drive-failure-stats build           # only build, from the cache (no network)
 
 | Option | Default | |
 |---|---|---|
-| `--cache <dir>` | `$XDG_CACHE_HOME/drive-failure-stats` | The archives. |
+| `--cache <dir>` | `cache` | The archives, in the current directory (the project's `cache/`, ignored by git). |
 | `--out <file>` | `drive-failure-stats.json` | The JSON. |
 | `--report <file>` | none | A Markdown report of each measure's spread per model, for checking the decoding. |
 | `--archives <names>` | all published | Only these, e.g. `data_2015,data_Q3_2026`. |
@@ -190,13 +190,48 @@ data (some firmware reports hours since a reset, or in another unit).
 
 ## Releases
 
-Each release is the data up to a quarter, tagged `data-<year>-q<quarter>`, with `drive-failure-stats.json`, its
-SHA-256 and `report.md`. The newest is always at
+Each release is the data up to a quarter, tagged `data-<year>-q<quarter>`:
+
+| Asset | Contents |
+| --- | --- |
+| `drive-failure-stats.json` | The data |
+| `report.md` | Each measure's spread per model, for checking the decoding |
+| `NOTICE.md` | Where the data comes from and Backblaze's conditions for it |
+| `SHA256SUMS`, `SHA256SUMS.asc` | Checksums of the above and their detached GPG signature |
+
+The newest is always at
 `https://github.com/nikarh/drive-failure-stats/releases/latest/download/drive-failure-stats.json`.
 
-To make one (`mise run release`): on a clean, pushed `main`, `scripts/release.sh` downloads what's missing,
-builds the JSON and the report, and creates the release with `gh`. It refuses when the newest quarter is released
-already. Backblaze publishes a quarter a month or two after it ends.
+### Verifying a download
+
+```sh
+base=https://github.com/nikarh/drive-failure-stats/releases/latest/download
+curl -fsSLO "$base/drive-failure-stats.json" -O "$base/SHA256SUMS" -O "$base/SHA256SUMS.asc"
+curl -fsSL https://raw.githubusercontent.com/nikarh/drive-failure-stats/main/docs/signing-key.asc | gpg --import
+gpg --verify SHA256SUMS.asc SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+The signing key is "drive-failure-stats releases", `D148923F974FD343564F8B04785AAE915321A4F0` (ed25519, expires
+2029-12-02).
+
+### Making one, each quarter
+
+Backblaze publishes a quarter's archive a month or two after the quarter ends. The **New Backblaze data** workflow
+checks every Monday (one `HEAD` request per quarter, nothing downloaded) and opens an issue when a quarter newer
+than the last release is out.
+
+Then, on a clean, pushed `main` of a checkout whose `cache/` holds the earlier archives:
+
+```sh
+mise run release
+```
+
+`scripts/release.sh` downloads only the new archive, builds the JSON and the report, signs the checksums with the
+release key (its passphrase from the desktop's secret store) and creates the release with `gh`. It refuses when the
+newest quarter is released already. Close the issue afterwards.
+
+The data is never built in CI: that would download all 37 GB from Backblaze on every run.
 
 ## Development
 
