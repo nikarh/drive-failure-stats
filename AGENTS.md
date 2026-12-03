@@ -12,9 +12,9 @@ Commit messages, code, tests and docs describe changes in general terms. Test fi
 - `src/fetch.rs` - the cache: downloading, verifying (SHA-1 from the server, else every CRC-32), the
   `.verified` records.
 - `src/day.rs` - reading one day's CSV into decoded rows.
-- `src/measures.rs` - the generic measures: which attribute, how it is decoded, its ranges. This table is a
-  contract with Spindle: a change to it changes the README's table and bumps `output::FORMAT` if the JSON's
-  meaning changes.
+- `src/measures.rs` - the generic measures: which attribute, how it is decoded, its ranges; and the decoding each
+  model's attribute buckets use (`attribute_decoding`). Both are a contract with Spindle: a change to them changes
+  the README's tables and bumps `output::FORMAT` if the JSON's meaning changes.
 - `src/model.rs` - model keys (what Spindle matches smartctl's model name on), SSD or not, Seagate or not.
 - `src/stats.rs` - adding up days per model and pooled, the per-drive state (ranges seen, history for
   `before_failure`, implausible hours).

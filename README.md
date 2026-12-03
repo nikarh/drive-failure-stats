@@ -11,7 +11,8 @@ drive-failure-stats downloads those archives once into a cache and adds them up 
 - **per year of service:** drives of one model bought in different years are different batches, and can fail at
   different rates;
 - **per attribute of each model:** every SMART attribute the model reports, rare and vendor-specific ones
-  included (ECC operations, helium, load friction, ...), by raw value and by the vendor's normalized value;
+  included (ECC operations, helium, load friction, ...), by raw value (decoded where the measures decode it) and by
+  the vendor's normalized value;
 - **before a failure:** what the failed drives showed (media errors, interface errors, mechanical trouble, or
   nothing).
 
@@ -63,7 +64,7 @@ An excerpt of a build of two archives (2013 and Q3 2026):
 
 ```json
 {
-  "format": 1,
+  "format": 2,
   "source": {
     "name": "Backblaze Drive Stats",
     "url": "https://www.backblaze.com/cloud-storage/resources/hard-drive-test-data",
@@ -74,6 +75,10 @@ An excerpt of a build of two archives (2013 and Q3 2026):
   },
   "measures": {
     "pending_sectors": { "attributes": [197], "group": "media", "unit": "sectors", "bounds": [0, 1, 8, 64, 512] }
+  },
+  "decodings": {
+    "celsius": { "description": "the low byte, °C (…); outside 1-99 has no value", "buckets": "linear" },
+    "low32": { "description": "the low 32 bits", "buckets": "log2" }
   },
   "pooled": { "hdd": { "…": "the same as a model" }, "ssd": { "…": "…" } },
   "models": {
@@ -97,10 +102,12 @@ An excerpt of a build of two archives (2013 and Q3 2026):
       },
       "attributes": {
         "5": {
+          "decoding": "low32",
           "raw": [[0, 4430299, 23], [1, 7373, 3], [2, 4811, 0], [3, 3646, 2], [4, 2118, 0], [5, 1536, 1], "…"],
           "normalized": [[0, 29, 1], [9, 124, 3], [10, 4451987, 29], "…"]
         },
-        "22": { "raw": [[23, 4452162, 33]], "normalized": [[10, 4452162, 33]] }
+        "22": { "decoding": "percent", "raw": [[100, 4452162, 33]], "normalized": [[10, 4452162, 33]] },
+        "194": { "decoding": "celsius", "raw": [[21, 1408, 0], [22, 9921, 0], [23, 31784, 1], "…"], "normalized": ["…"] }
       }
     }
   }
@@ -123,11 +130,15 @@ An excerpt of a build of two archives (2013 and Q3 2026):
   drive is first seen less its power-on hours, so it also places drives that were already running when the data
   starts. `unknown`: no power-on hours when first seen. Backblaze's data has no manufacturing date, so the year of
   service stands in for the batch: drives bought together are usually made together.
-- **`attributes`**: every attribute the model reported, by number, as Backblaze recorded it, with no decoding.
-  `raw` counts raw values in powers of two (bucket 0 is 0, bucket k is 2^(k-1) to 2^k - 1); `normalized` counts the
-  vendor's own 1-253 scale in tens (bucket k is 10k to 10k + 9). Each is `[bucket, drive days, failures]`, empty
-  buckets left out. These are per model only: the same attribute means different things for different vendors.
-  The measures above are the comparable, decoded subset.
+- **`attributes`**: every attribute the model reported, by number. `decoding` names how its raw values were
+  decoded before they were counted (see below); `raw` counts the decoded values in the decoding's buckets;
+  `normalized` counts the vendor's own 1-253 scale in tens (bucket k is 10k to 10k + 9). Each is
+  `[bucket, drive days, failures]`, empty buckets left out. A raw value that decodes to nothing (a temperature of
+  0, hours above 25 years, …) isn't counted in `raw`, so `raw` can have fewer drive days than `normalized`. These
+  are per model only: the same attribute means different things for different vendors. The measures above are the
+  comparable subset.
+- **`decodings`**: each decoding a model's attribute can name, with what it does and its `buckets`: `log2` (bucket 0
+  is 0, bucket k is 2^(k-1) to 2^k - 1) or `linear` (bucket k is the value k).
 - Counts are raw: the reader decides how few drive days are too few to say anything.
 
 ### Model keys
@@ -136,6 +147,41 @@ A model is matched on its model number: upper case, `_` read as a space, without
 `WD`, `HGST`, `HITACHI`, `TOSHIBA`, `SEAGATE`, `SAMSUNG`, `MICRON`, `CRUCIAL`, `INTEL`), and without a `-xxxx`
 suffix on the last word. So smartctl's `ST12000NM0008-2H3101` and Backblaze's `ST12000NM0008` are both
 `ST12000NM0008`, and `WDC WUH722222ALE6L4` is `WUH722222ALE6L4`.
+
+### Attribute decodings
+
+Several attributes pack more than one number into their raw value: most drives keep the lowest and highest
+temperature ever seen above the current one (28 °C, lowest 20, highest 45 is `0x002D0014001C`, 193 billion), and
+Seagate counts operations below its read and seek errors. Bucketed as they are, such values group drives by
+something else than the attribute's number. So a model's attribute is decoded the way the measures decode it for
+that kind of drive (Seagate hard disk, SSD, other), and left as it is where there is no rule:
+
+| Attribute | Seagate hard disks (`ST` + digit) | Other hard disks | SSDs | Buckets |
+|---|---|---|---|---|
+| 1, 7 | `seagate_errors`: bits 32-47 | `low16` | `low16` | log2 |
+| 10 | `low16` | `low16` | `low16` | log2 |
+| 188 | `timeouts` | `timeouts` | `timeouts` | log2 |
+| 4, 5, 12, 184, 187, 189, 192, 193, 196, 197, 198, 199 | `low32` | `low32` | `low32` | log2 |
+| 9 | `hours` | `hours` | `hours` | log2 |
+| 240 | `hours` | `raw` | `raw` | log2 |
+| 194, 190 | `celsius`: the low byte | `celsius` | `celsius` | linear |
+| 22 | `percent` | `percent` | `percent` | linear |
+| 241, 242 | `terabytes` | `terabytes` | `raw` | log2 |
+| any other | `raw` | `raw` | `raw` | log2 |
+
+The decodings are those of the measures' table below, with no value where a measure has none: `low32`, `low16`,
+`seagate_errors` (bits 32-47), `timeouts` (as `command_timeouts`), `hours` (low 32 bits, none above 25 years),
+`celsius` (the low byte, none outside 1-99), `percent` (low 16 bits, none above 100), `terabytes` (as
+`written_tb`), `raw` (the value as it is). 190, the airflow temperature, is packed like 194. 9 and 240 are each
+decoded by themselves: the measure `power_on_hours` combines them (and leaves out a drive's implausible hours), the
+attributes don't.
+
+Temperatures and percentages are bucketed by value, a bucket per °C or per cent: a few degrees matter, and in
+powers of two everything between 32 and 63 °C would be one bucket. A reader adds up neighbouring buckets for
+whatever ranges it shows. Everything else spans orders of magnitude and stays in powers of two.
+
+To find a disk's bucket: take the model's attribute's `decoding`, apply it to the disk's raw value, and bucket the
+result by the decoding's `buckets` in `decodings`. A value that decodes to nothing has no bucket.
 
 ### Measures
 
@@ -158,7 +204,7 @@ its own drive's values the same way before looking them up.
 | `command_timeouts` | 188 | interface | a value above 16 bits with nothing above bit 47 is three 16-bit counters (Seagate, WD): the low 16 bits. Else low 32 bits. |
 | `crc_errors` | 199 | interface | low 32 bits |
 | `power_on_hours` | 9, 240 | usage | low 32 bits; above 25 years is another unit and left out. Seagate hard disks: the larger of 9 and 240 (head-flying hours), since 9 restarts from zero on some firmware after about 78,000 hours. |
-| `temperature` | 194 | usage | the low byte, °C; outside 1-99 is left out |
+| `temperature` | 194 | usage | the low byte, °C (higher bytes hold the lowest and highest seen); outside 1-99 is left out |
 | `load_cycles` | 193 | usage | low 32 bits |
 | `start_stops` | 4 | usage | low 32 bits |
 | `power_cycles` | 12 | usage | low 32 bits |

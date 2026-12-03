@@ -3,11 +3,13 @@
 use std::collections::HashMap;
 use std::io::Read;
 
-use crate::measures::{self, Kind, NONE};
+use crate::measures::{self, Decoding, Kind, NONE};
 use crate::model;
 
-/// Raw values are counted in powers of two: bucket 0 is 0, bucket k is 2^(k-1) to 2^k - 1.
-pub const RAW_BUCKETS: usize = 65;
+/// Raw values are counted after their attribute's decoding ([`measures::attribute_decoding`]), in the decoding's
+/// buckets: powers of two (bucket 0 is 0, bucket k is 2^(k-1) to 2^k - 1, at most 64) or the value itself (at most
+/// [`measures::LINEAR_MAX`]).
+pub const RAW_BUCKETS: usize = 101;
 /// Normalized values (the vendor's own 1-253 scale) in tens: bucket k is 10k to 10k + 9.
 pub const NORMALIZED_BUCKETS: usize = 26;
 /// Counts of one attribute: the raw buckets, then the normalized ones.
@@ -32,6 +34,8 @@ pub struct Day {
     /// The model names of the day (cleaned), indexed by [`Row::model`].
     pub models: Vec<String>,
     pub rows: Vec<Row>,
+    /// Each model's kind, indexed by [`Row::model`].
+    pub kinds: Vec<Kind>,
     /// The attributes the day's CSV has columns for.
     pub attributes: Vec<u8>,
     /// Per model, per attribute of [`Day::attributes`]: [`ATTRIBUTE_SLOTS`] counts.
@@ -59,12 +63,6 @@ fn number(field: &[u8]) -> Option<u64> {
     // Integral and in range: the conversion is exact.
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     (f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f < 1.8e19).then_some(f as u64)
-}
-
-/// The raw bucket of a value.
-#[must_use]
-pub fn raw_bucket(raw: u64) -> usize {
-    raw.bit_width() as usize
 }
 
 /// The normalized bucket of a value.
@@ -139,12 +137,50 @@ fn columns(header: &csv::ByteRecord) -> Result<Columns, Error> {
     })
 }
 
+/// Adds a row's attributes to its model's counts: each raw value decoded and bucketed, each normalized one in
+/// tens.
+fn count_attributes(
+    counts: &mut [Count],
+    attributes: &[(u8, Option<usize>, Option<usize>)],
+    decodings: &[Decoding],
+    record: &csv::ByteRecord,
+    failure: bool,
+) {
+    for ((slots, &(_, raw, normalized)), decoding) in counts
+        .as_chunks_mut::<ATTRIBUTE_SLOTS>()
+        .0
+        .iter_mut()
+        .zip(attributes)
+        .zip(decodings)
+    {
+        let mut add = |slot: usize| {
+            if let Some(c) = slots.get_mut(slot) {
+                c[0] += 1;
+                c[1] += u32::from(failure);
+            }
+        };
+        if let Some(bucket) = raw
+            .and_then(|c| record.get(c))
+            .and_then(number)
+            .and_then(|v| decoding.bucket(v))
+        {
+            add(bucket);
+        }
+        if let Some(v) = normalized.and_then(|c| record.get(c)).and_then(number) {
+            add(RAW_BUCKETS + normalized_bucket(v));
+        }
+    }
+}
+
 /// Reads one day's CSV.
 pub fn read(reader: impl Read, day: i64) -> Result<Day, Error> {
     let mut csv = csv::ReaderBuilder::new().flexible(true).from_reader(reader);
     let cols = columns(csv.byte_headers()?)?;
 
     let mut models: Vec<String> = Vec::new();
+    let mut kinds: Vec<Kind> = Vec::new();
+    // Per model, each attribute's decoding.
+    let mut decodings: Vec<Vec<Decoding>> = Vec::new();
     let mut counts: Vec<Vec<Count>> = Vec::new();
     // Each model name's index and kind.
     let mut index: HashMap<Vec<u8>, (u32, Kind)> = HashMap::new();
@@ -169,6 +205,13 @@ pub fn read(reader: impl Read, day: i64) -> Result<Day, Error> {
             };
             let known = (u32::try_from(models.len()).unwrap_or(u32::MAX), kind);
             models.push(name);
+            kinds.push(kind);
+            decodings.push(
+                cols.attributes
+                    .iter()
+                    .map(|a| measures::attribute_decoding(a.0, kind))
+                    .collect(),
+            );
             counts.push(vec![[0; 2]; cols.attributes.len() * ATTRIBUTE_SLOTS]);
             index.insert(m.to_vec(), known);
             known
@@ -198,26 +241,11 @@ pub fn read(reader: impl Read, day: i64) -> Result<Day, Error> {
         if let Some(w) = values.get_mut(measures::WORKLOAD) {
             *w = workload;
         }
-        if let Some(model_counts) = counts.get_mut(model as usize) {
-            for (slots, &(_, raw, normalized)) in model_counts
-                .as_chunks_mut::<ATTRIBUTE_SLOTS>()
-                .0
-                .iter_mut()
-                .zip(&cols.attributes)
-            {
-                let mut add = |slot: usize| {
-                    if let Some(c) = slots.get_mut(slot) {
-                        c[0] += 1;
-                        c[1] += u32::from(failure);
-                    }
-                };
-                if let Some(v) = raw.and_then(|c| record.get(c)).and_then(number) {
-                    add(raw_bucket(v));
-                }
-                if let Some(v) = normalized.and_then(|c| record.get(c)).and_then(number) {
-                    add(RAW_BUCKETS + normalized_bucket(v));
-                }
-            }
+        if let (Some(model_counts), Some(decodings)) = (
+            counts.get_mut(model as usize),
+            decodings.get(model as usize),
+        ) {
+            count_attributes(model_counts, &cols.attributes, decodings, &record, failure);
         }
         rows.push(Row {
             serial: String::from_utf8_lossy(s).into(),
@@ -234,6 +262,7 @@ pub fn read(reader: impl Read, day: i64) -> Result<Day, Error> {
     Ok(Day {
         day,
         models,
+        kinds,
         rows,
         attributes: cols.attributes.iter().map(|a| a.0).collect(),
         counts,
@@ -246,10 +275,10 @@ mod tests {
 
     #[test]
     fn reads_a_day() {
-        let csv = "\u{feff}date,serial_number,model,capacity_bytes,failure,smart_1_normalized,smart_1_raw,smart_5_raw,smart_9_raw,smart_188_raw,smart_197_raw,smart_194_raw,smart_240_raw,smart_241_raw,smart_242_raw\n\
-            2026-09-30,TEST0001,ST12000NM0008,12000138625024,0,83,858993459200,0,2739,12885098499,,36,80774,160475805144,700226741606\n\
-            2026-09-30,TEST0002,WDC  WUH721414ALE6L4,14000519643136,1,100,12,8.0,20000,,3,0,,,\n\
-            2026-09-30,,WDC WUH721414ALE6L4,14000519643136,0,,,,,,,,,,\n";
+        let csv = "\u{feff}date,serial_number,model,capacity_bytes,failure,smart_1_normalized,smart_1_raw,smart_5_raw,smart_9_raw,smart_188_raw,smart_197_raw,smart_194_raw,smart_190_raw,smart_240_raw,smart_241_raw,smart_242_raw\n\
+            2026-09-30,TEST0001,ST12000NM0008,12000138625024,0,83,858993459200,0,2739,12885098499,,36,403898396,80774,160475805144,700226741606\n\
+            2026-09-30,TEST0002,WDC  WUH721414ALE6L4,14000519643136,1,100,12,8.0,20000,,3,193274839068,,,,\n\
+            2026-09-30,,WDC WUH721414ALE6L4,14000519643136,0,,,,,,,,,,,\n";
         let day = read(csv.as_bytes(), 7).unwrap();
         assert_eq!(day.day, 7);
         assert_eq!(day.models, ["ST12000NM0008", "WDC WUH721414ALE6L4"]);
@@ -273,30 +302,45 @@ mod tests {
         assert_eq!(v(b, "read_errors"), 12);
         assert_eq!(v(b, "reallocated_sectors"), 8);
         assert_eq!(v(b, "pending_sectors"), 3);
-        assert_eq!(v(b, "temperature"), NONE);
+        assert_eq!(v(b, "temperature"), 28);
         assert_eq!(v(b, "spin_retries"), NONE);
 
-        // Every attribute is counted per model, raw and normalized.
-        assert_eq!(day.attributes, [1, 5, 9, 188, 194, 197, 240, 241, 242]);
+        // Every attribute is counted per model, raw (decoded) and normalized.
+        assert_eq!(day.attributes, [1, 5, 9, 188, 190, 194, 197, 240, 241, 242]);
         let slot = |model: usize, attribute: u8, slot: usize| {
             let at = day.attributes.iter().position(|&a| a == attribute).unwrap();
             day.counts[model][at * ATTRIBUTE_SLOTS + slot]
         };
-        assert_eq!(slot(0, 1, raw_bucket(858_993_459_200)), [1, 0]);
+        let log2 = |v: u64| v.bit_width() as usize;
+        // Seagate's 200 read errors (in bits 32-47), not the 858 billion of the raw value.
+        assert_eq!(slot(0, 1, log2(200)), [1, 0]);
         assert_eq!(slot(0, 1, RAW_BUCKETS + 8), [1, 0]);
+        assert_eq!(slot(1, 1, log2(12)), [1, 1]);
         assert_eq!(slot(1, 1, RAW_BUCKETS + 10), [1, 1]);
-        assert_eq!(slot(1, 197, raw_bucket(3)), [1, 1]);
+        assert_eq!(slot(1, 197, log2(3)), [1, 1]);
+        assert_eq!(slot(0, 188, log2(3)), [1, 0]);
+        // Temperatures by °C: 36 plain, 28 from 0x2D_0014_001C (28, lowest 20, highest 45); 0x1813_001C is 28.
+        assert_eq!(slot(0, 194, 36), [1, 0]);
+        assert_eq!(slot(1, 194, 28), [1, 1]);
+        assert_eq!(slot(0, 190, 28), [1, 0]);
+        assert_eq!(slot(0, 240, log2(80_774)), [1, 0]);
         assert_eq!(slot(1, 240, 0), [0, 0]);
+        assert!(day.kinds[0].seagate_hdd && !day.kinds[1].seagate_hdd);
     }
 
     #[test]
     fn buckets() {
-        assert_eq!(raw_bucket(0), 0);
-        assert_eq!(raw_bucket(1), 1);
-        assert_eq!(raw_bucket(2), 2);
-        assert_eq!(raw_bucket(3), 2);
-        assert_eq!(raw_bucket(4), 3);
-        assert_eq!(raw_bucket(u64::MAX), 64);
+        let raw = |v| Decoding::Raw.bucket(v).unwrap();
+        assert_eq!(raw(0), 0);
+        assert_eq!(raw(1), 1);
+        assert_eq!(raw(2), 2);
+        assert_eq!(raw(3), 2);
+        assert_eq!(raw(4), 3);
+        assert_eq!(raw(u64::MAX), 64);
+        assert!(raw(u64::MAX) < RAW_BUCKETS);
+        assert_eq!(Decoding::Celsius.bucket(0x002D_0014_001C), Some(28));
+        assert_eq!(Decoding::Percent.bucket(100), Some(100));
+        assert!(usize::try_from(measures::LINEAR_MAX).unwrap() < RAW_BUCKETS);
         assert_eq!(normalized_bucket(0), 0);
         assert_eq!(normalized_bucket(100), 10);
         assert_eq!(normalized_bucket(253), 25);

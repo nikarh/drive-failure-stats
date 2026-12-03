@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::dates;
 use crate::day::{ATTRIBUTE_SLOTS, Day, Row};
-use crate::measures::{self, Group, MAX_RANGES, N, NONE};
+use crate::measures::{self, Decoding, Group, MAX_RANGES, N, NONE};
 use crate::model;
 
 /// How long before a failure the values it is compared with are from: at least this many days.
@@ -80,8 +80,9 @@ pub struct ModelInfo {
     pub stats: Stats,
     /// Drive days whose power-on hours were left out.
     pub implausible_hours: u64,
-    /// Per attribute: [drive days, failures] per raw and normalized bucket (see [`crate::day`]).
-    pub attributes: BTreeMap<u8, Vec<[u64; 2]>>,
+    /// Per attribute: how its raw values were decoded, and [drive days, failures] per raw and normalized bucket
+    /// (see [`crate::day`]).
+    pub attributes: BTreeMap<u8, Attribute>,
     /// Per year the drives went into service ([`UNKNOWN_YEAR`]: no power-on hours when first seen).
     pub cohorts: BTreeMap<i64, Cohort>,
 }
@@ -95,6 +96,14 @@ pub struct Cohort {
 }
 
 pub const UNKNOWN_YEAR: i64 = 0;
+
+/// One attribute of a model.
+#[derive(Clone, Debug)]
+pub struct Attribute {
+    pub decoding: Decoding,
+    /// [drive days, failures] per raw and normalized bucket.
+    pub counts: Vec<[u64; 2]>,
+}
 
 /// The year a drive went into service: the day it is first seen, less its power-on hours.
 fn service_year(day: i64, hours: u32) -> i64 {
@@ -269,7 +278,7 @@ impl Aggregate {
 
     /// Adds a day's attribute counts to its models'.
     fn merge_attributes(&mut self, ids: &[u32], day: &Day) {
-        for (&id, counts) in ids.iter().zip(&day.counts) {
+        for ((&id, counts), &kind) in ids.iter().zip(&day.counts).zip(&day.kinds) {
             let Some(info) = self.models.get_mut(id as usize) else {
                 continue;
             };
@@ -284,8 +293,11 @@ impl Aggregate {
                 let total = info
                     .attributes
                     .entry(attribute)
-                    .or_insert_with(|| vec![[0; 2]; ATTRIBUTE_SLOTS]);
-                for (t, c) in total.iter_mut().zip(slots) {
+                    .or_insert_with(|| Attribute {
+                        decoding: measures::attribute_decoding(attribute, kind),
+                        counts: vec![[0; 2]; ATTRIBUTE_SLOTS],
+                    });
+                for (t, c) in total.counts.iter_mut().zip(slots) {
                     t[0] += u64::from(c[0]);
                     t[1] += u64::from(c[1]);
                 }
@@ -464,6 +476,7 @@ mod tests {
             }],
             day,
             models: vec!["WDC TESTMODEL1".into()],
+            kinds: vec![measures::Kind::default()],
             rows,
         }
     }
@@ -512,7 +525,8 @@ mod tests {
         assert_eq!((b.present_none, b.rose_none), (0, 0));
         assert_eq!(agg.pooled[0].drive_days, 79);
         // Attribute counts add up over the days.
-        assert_eq!(info.attributes[&5][0], [79, 0]);
+        assert_eq!(info.attributes[&5].counts[0], [79, 0]);
+        assert_eq!(info.attributes[&5].decoding, Decoding::Low32);
         // No power-on hours: the service year is unknown.
         assert_eq!(
             info.cohorts[&UNKNOWN_YEAR],

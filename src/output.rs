@@ -7,11 +7,11 @@ use serde::Serialize;
 
 use crate::dates;
 use crate::day::RAW_BUCKETS;
-use crate::measures::{self, Group, NONE};
+use crate::measures::{self, Buckets, Decoding, Group, NONE};
 use crate::stats::{Aggregate, Before, ModelInfo, SIGNS, Stats, UNKNOWN_YEAR};
 
 /// The version of the JSON's shape.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 
 pub const SOURCE_URL: &str =
     "https://www.backblaze.com/cloud-storage/resources/hard-drive-test-data";
@@ -30,6 +30,8 @@ pub struct Output {
     pub format: u32,
     pub source: Source,
     pub measures: BTreeMap<&'static str, MeasureInfo>,
+    /// How attributes' raw values are decoded before they are bucketed, by the name each model's attribute gives.
+    pub decodings: BTreeMap<Decoding, DecodingInfo>,
     /// `hdd` and `ssd`: every model of the kind.
     pub pooled: BTreeMap<&'static str, StatsOut>,
     /// By model key (see the README).
@@ -63,6 +65,12 @@ pub struct MeasureInfo {
     pub unit: &'static str,
     /// The lower bound of each range.
     pub bounds: &'static [u32],
+}
+
+#[derive(Serialize)]
+pub struct DecodingInfo {
+    pub description: &'static str,
+    pub buckets: Buckets,
 }
 
 #[derive(Serialize)]
@@ -106,14 +114,16 @@ pub struct ModelOut {
     pub stats: StatsOut,
     /// By the year the drives went into service (`unknown`: no power-on hours): [drives, drive days, failures].
     pub cohorts: BTreeMap<String, [u64; 3]>,
-    /// Every attribute the model reported, by number, as Backblaze recorded it.
+    /// Every attribute the model reported, by number.
     pub attributes: BTreeMap<u8, AttributeOut>,
 }
 
 /// One attribute's drive days and failures by value: `[bucket, drive days, failures]`, empty buckets left out.
 #[derive(Serialize)]
 pub struct AttributeOut {
-    /// Raw values in powers of two: bucket 0 is 0, bucket k is 2^(k-1) to 2^k - 1.
+    /// How the raw values were decoded before they were bucketed (see [`Output::decodings`]).
+    pub decoding: Decoding,
+    /// Decoded raw values, in the decoding's buckets. Values that decode to nothing aren't counted.
     pub raw: Vec<[u64; 3]>,
     /// The vendor's normalized value (1-253) in tens: bucket k is 10k to 10k + 9.
     pub normalized: Vec<[u64; 3]>,
@@ -206,11 +216,12 @@ fn model(info: &ModelInfo) -> ModelOut {
         attributes: info
             .attributes
             .iter()
-            .map(|(&attribute, slots)| {
-                let (raw, normalized) = slots.split_at(RAW_BUCKETS.min(slots.len()));
+            .map(|(&attribute, a)| {
+                let (raw, normalized) = a.counts.split_at(RAW_BUCKETS.min(a.counts.len()));
                 (
                     attribute,
                     AttributeOut {
+                        decoding: a.decoding,
                         raw: buckets(raw),
                         normalized: buckets(normalized),
                     },
@@ -262,6 +273,16 @@ pub fn build(agg: &Aggregate, archives: Vec<ArchiveOut>, min_drive_days: u64) ->
                     bounds: m.bounds,
                 };
                 (m.name, info)
+            })
+            .collect(),
+        decodings: Decoding::ALL
+            .into_iter()
+            .map(|d| {
+                let info = DecodingInfo {
+                    description: d.description(),
+                    buckets: d.buckets(),
+                };
+                (d, info)
             })
             .collect(),
         pooled: [("hdd", stats(hdd)), ("ssd", stats(ssd))]
@@ -368,11 +389,14 @@ mod tests {
         let mut agg = Aggregate::new();
         let mut values = [NONE; measures::N];
         values[2] = 3;
+        let mut counts = vec![[0; 2]; crate::day::ATTRIBUTE_SLOTS];
+        counts[28] = [1, 1];
         let day = Day {
-            attributes: Vec::new(),
-            counts: vec![Vec::new()],
+            attributes: vec![194],
+            counts: vec![counts],
             day: dates::parse("2026-09-30").unwrap(),
             models: vec!["WDC TESTMODEL1".into()],
+            kinds: vec![measures::Kind::default()],
             rows: vec![Row {
                 serial: "TEST0001".into(),
                 model: 0,
@@ -399,7 +423,17 @@ mod tests {
             serde_json::json!([9, 240])
         );
         assert_eq!(model["cohorts"]["unknown"], serde_json::json!([1, 1, 1]));
-        assert_eq!(model["attributes"], serde_json::json!({}));
+        assert_eq!(
+            model["attributes"]["194"],
+            serde_json::json!({ "decoding": "celsius", "raw": [[28, 1, 1]], "normalized": [] })
+        );
+        assert_eq!(json["format"], 2);
+        assert_eq!(json["decodings"]["celsius"]["buckets"], "linear");
+        assert_eq!(json["decodings"]["seagate_errors"]["buckets"], "log2");
+        assert_eq!(
+            json["decodings"].as_object().unwrap().len(),
+            Decoding::ALL.len()
+        );
         assert_eq!(json["pooled"]["ssd"]["drive_days"], 0);
         assert!(build(&agg, Vec::new(), 2).models.is_empty());
         assert!(report(&agg, 1).contains("## TESTMODEL1"));
