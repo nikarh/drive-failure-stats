@@ -197,27 +197,45 @@ Each release is the data up to a quarter, tagged `data-<year>-q<quarter>`:
 | `drive-failure-stats.json` | The data |
 | `report.md` | Each measure's spread per model, for checking the decoding |
 | `NOTICE.md` | Where the data comes from and Backblaze's conditions for it |
-| `SHA512SUMS`, `SHA512SUMS.sig` | SHA-512 checksums of the above and their ML-DSA-87 signature |
+| `SHA512SUMS` | SHA-512 checksums of the above |
+| `SHA512SUMS.sig` | Their ML-DSA-87 signature |
+| `SHA512SUMS.asc` | Their ed25519 GPG signature |
 
 The newest is always at
 `https://github.com/nikarh/drive-failure-stats/releases/latest/download/drive-failure-stats.json`.
 
 ### Verifying a download
 
-Releases are signed with **ML-DSA-87** (FIPS 204), a post-quantum signature from NSA's CNSA 2.0 suite, over SHA-512
-checksums. Checking it takes OpenSSL 3.5 or later (`openssl version`); GnuPG can't verify ML-DSA yet.
+`SHA512SUMS` is signed twice, with two keys:
+
+- `SHA512SUMS.sig`: **ML-DSA-87** (FIPS 204), the post-quantum signature of NSA's CNSA 2.0 suite. Checking it takes
+  OpenSSL 3.5 or later (`openssl version`).
+- `SHA512SUMS.asc`: **ed25519** with GnuPG, which any GPG checks.
+
+Check both where you can: then a forged release needs both algorithms broken. Where OpenSSL is older, the GPG
+signature alone still works.
 
 ```sh
 base=https://github.com/nikarh/drive-failure-stats/releases/latest/download
-curl -fsSLO "$base/drive-failure-stats.json" -O "$base/SHA512SUMS" -O "$base/SHA512SUMS.sig"
-curl -fsSLO https://raw.githubusercontent.com/nikarh/drive-failure-stats/main/docs/signing-key.pem
+keys=https://raw.githubusercontent.com/nikarh/drive-failure-stats/main/docs
+curl -fsSLO "$base/drive-failure-stats.json" -O "$base/SHA512SUMS" -O "$base/SHA512SUMS.sig" -O "$base/SHA512SUMS.asc"
+
+curl -fsSLO "$keys/signing-key.pem"
 openssl pkeyutl -verify -pubin -inkey signing-key.pem -rawin -in SHA512SUMS -sigfile SHA512SUMS.sig
+
+curl -fsSL "$keys/signing-key.asc" | gpg --import
+gpg --verify SHA512SUMS.asc SHA512SUMS
+
 sha512sum --check --ignore-missing SHA512SUMS
 ```
 
-The public key is `docs/signing-key.pem`. Its fingerprint, the SHA-384 of its DER encoding
-(`openssl pkey -pubin -in signing-key.pem -outform DER | sha384sum`), is
-`81c01de19590cb222deed220b88ed9c01c02b52628a80ab49517a0bbaf83e2bee7c59251908d3dab258cabff72852d41`.
+The keys:
+
+- ML-DSA-87, `docs/signing-key.pem`. Its fingerprint, the SHA-384 of its DER encoding
+  (`openssl pkey -pubin -in signing-key.pem -outform DER | sha384sum`), is
+  `81c01de19590cb222deed220b88ed9c01c02b52628a80ab49517a0bbaf83e2bee7c59251908d3dab258cabff72852d41`.
+- ed25519, `docs/signing-key.asc`: "drive-failure-stats releases", `D148923F974FD343564F8B04785AAE915321A4F0`,
+  expires 2029-12-02.
 
 ### Making one, each quarter
 
@@ -231,10 +249,10 @@ Then, on a clean, pushed `main` of a checkout whose `cache/` holds the earlier a
 mise run release
 ```
 
-`scripts/release.sh` downloads only the new archive, builds the JSON and the report, signs the checksums with the
-release key (`~/.local/share/drive-failure-stats/release-ml-dsa-87.key.pem`, or `$DRIVE_FAILURE_STATS_KEY`,
-encrypted with a passphrase from the desktop's secret store) and creates the release with `gh`. It refuses when the
-newest quarter is released already. Close the issue afterwards.
+`scripts/release.sh` downloads only the new archive, builds the JSON and the report, signs the checksums with both
+release keys (the ML-DSA key in `~/.local/share/drive-failure-stats/release-ml-dsa-87.key.pem`, or
+`$DRIVE_FAILURE_STATS_KEY`, the GPG key in your keyring; both passphrases from the desktop's secret store) and
+creates the release with `gh`. It refuses when the newest quarter is released already. Close the issue afterwards.
 
 The data is never built in CI: that would download all 37 GB from Backblaze on every run.
 

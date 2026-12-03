@@ -27,13 +27,19 @@ if gh release view "${tag}" >/dev/null 2>&1; then
   exit 1
 fi
 cp NOTICE.md out/NOTICE.md
-# Checksums (SHA-512), signed with the project's ML-DSA-87 release key (FIPS 204). The key is kept outside the
-# repository, encrypted with a passphrase from the desktop's secret store.
+# Checksums (SHA-512), signed twice: with the project's ML-DSA-87 key (FIPS 204, post-quantum), kept outside the
+# repository and encrypted with a passphrase from the desktop's secret store, and with its ed25519 GPG key, for tools
+# without ML-DSA. A verifier that checks both is safe as long as either algorithm holds.
 key=${DRIVE_FAILURE_STATS_KEY:-${XDG_DATA_HOME:-$HOME/.local/share}/drive-failure-stats/release-ml-dsa-87.key.pem}
 (cd out && sha512sum drive-failure-stats.json report.md NOTICE.md > SHA512SUMS)
 secret-tool lookup service drive-failure-stats-release-mldsa \
   | openssl pkeyutl -sign -passin fd:0 -inkey "${key}" -rawin -in out/SHA512SUMS -out out/SHA512SUMS.sig
 openssl pkeyutl -verify -pubin -inkey docs/signing-key.pem -rawin -in out/SHA512SUMS -sigfile out/SHA512SUMS.sig
+gpg_key=D148923F974FD343564F8B04785AAE915321A4F0
+secret-tool lookup service drive-failure-stats-release-gpg \
+  | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --local-user "${gpg_key}" \
+    --armor --detach-sign -o out/SHA512SUMS.asc out/SHA512SUMS
+gpg --verify out/SHA512SUMS.asc out/SHA512SUMS
 
 {
   echo "Backblaze Drive Stats from $(jq -r .source.first_day "${json}") to ${last_day}, aggregated by"
@@ -44,7 +50,8 @@ openssl pkeyutl -verify -pubin -inkey docs/signing-key.pem -rawin -in out/SHA512
   jq -r '"- Archives: \([.source.archives[].name] | join(", "))"' "${json}"
   echo
   echo "\`report.md\` shows how each measure is spread per model, to check the decoding. \`SHA512SUMS\` is signed"
-  echo "with the project's ML-DSA-87 release key (docs/signing-key.pem); see the README to verify a download."
+  echo "twice: SHA512SUMS.sig with the project's ML-DSA-87 key (docs/signing-key.pem) and SHA512SUMS.asc with its"
+  echo "GPG key D148923F974FD343564F8B04785AAE915321A4F0 (docs/signing-key.asc). The README says how to verify them."
   echo
   echo "Data source: Backblaze Drive Stats (https://www.backblaze.com/cloud-storage/resources/hard-drive-test-data)."
   echo "Backblaze's conditions apply to these files: cite Backblaze as the source if you use the data; you are solely"
@@ -54,5 +61,5 @@ openssl pkeyutl -verify -pubin -inkey docs/signing-key.pem -rawin -in out/SHA512
 
 gh release create "${tag}" "${draft[@]}" --target "$(git rev-parse HEAD)" \
   --title "Drive stats to ${last_day}" --notes-file out/notes.md \
-  "${json}" out/report.md out/NOTICE.md out/SHA512SUMS out/SHA512SUMS.sig
+  "${json}" out/report.md out/NOTICE.md out/SHA512SUMS out/SHA512SUMS.sig out/SHA512SUMS.asc
 echo "released ${tag}"
