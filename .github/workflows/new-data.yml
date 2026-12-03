@@ -1,0 +1,72 @@
+name: New Backblaze data
+
+# Opens an issue when Backblaze has published a quarter newer than the last data release, as a reminder to run
+# scripts/release.sh (the data is built on a machine with the archives cached, never here). One HEAD request per
+# quarter checked; nothing is downloaded.
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: new-data
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: check for a new quarter
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Look for a published quarter newer than the last release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BASE_URL: https://f001.backblazeb2.com/file/Backblaze-Hard-Drive-Data
+        run: |
+          set -euo pipefail
+          # The newest data release: data-<year>-q<quarter>.
+          last=$(gh release list --limit 100 --json tagName --jq '[.[].tagName | select(test("^data-[0-9]{4}-q[1-4]$"))] | sort | last // ""')
+          if [[ -z "$last" ]]; then
+            echo "::notice::No data release yet"
+            year=2026 quarter=2
+          else
+            year=${last#data-}; year=${year%%-*}
+            quarter=${last##*-q}
+          fi
+          this_year=$(date -u +%Y)
+          this_quarter=$(( ($(date -u +%-m) - 1) / 3 + 1 ))
+          newest=""
+          # Every quarter after the last release, up to the current one.
+          while true; do
+            quarter=$((quarter + 1))
+            if (( quarter > 4 )); then quarter=1; year=$((year + 1)); fi
+            if (( year > this_year || (year == this_year && quarter > this_quarter) )); then break; fi
+            name="data_Q${quarter}_${year}"
+            status=$(curl -s -o /dev/null -w '%{http_code}' -I "$BASE_URL/$name.zip")
+            echo "$name: HTTP $status"
+            if [[ "$status" == 200 ]]; then newest=$name; fi
+          done
+          if [[ -z "$newest" ]]; then
+            echo "Nothing newer than ${last:-the start} yet"
+            exit 0
+          fi
+          title="Backblaze published ${newest}: release the data"
+          if [[ -n "$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[].number')" ]]; then
+            echo "An issue is open already: $title"
+            exit 0
+          fi
+          gh issue create --title "$title" --body "Backblaze has published \`${newest}.zip\` (the last data release is \`${last:-none}\`).
+
+          On a clean, pushed \`main\`, with the cache in \`cache/\`:
+
+          \`\`\`sh
+          mise run release
+          \`\`\`
+
+          It downloads only the new archives, builds the JSON and publishes the release. Close this issue once it's out."
