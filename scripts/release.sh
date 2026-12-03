@@ -27,13 +27,13 @@ if gh release view "${tag}" >/dev/null 2>&1; then
   exit 1
 fi
 cp NOTICE.md out/NOTICE.md
-# Checksums, signed with the project's release key (its passphrase in the desktop's secret store).
-key=D148923F974FD343564F8B04785AAE915321A4F0
-(cd out && sha256sum drive-failure-stats.json report.md NOTICE.md > SHA256SUMS)
-secret-tool lookup service drive-failure-stats-release-gpg \
-  | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --local-user "${key}" \
-    --armor --detach-sign -o out/SHA256SUMS.asc out/SHA256SUMS
-gpg --verify out/SHA256SUMS.asc out/SHA256SUMS
+# Checksums (SHA-512), signed with the project's ML-DSA-87 release key (FIPS 204). The key is kept outside the
+# repository, encrypted with a passphrase from the desktop's secret store.
+key=${DRIVE_FAILURE_STATS_KEY:-${XDG_DATA_HOME:-$HOME/.local/share}/drive-failure-stats/release-ml-dsa-87.key.pem}
+(cd out && sha512sum drive-failure-stats.json report.md NOTICE.md > SHA512SUMS)
+secret-tool lookup service drive-failure-stats-release-mldsa \
+  | openssl pkeyutl -sign -passin fd:0 -inkey "${key}" -rawin -in out/SHA512SUMS -out out/SHA512SUMS.sig
+openssl pkeyutl -verify -pubin -inkey docs/signing-key.pem -rawin -in out/SHA512SUMS -sigfile out/SHA512SUMS.sig
 
 {
   echo "Backblaze Drive Stats from $(jq -r .source.first_day "${json}") to ${last_day}, aggregated by"
@@ -43,8 +43,8 @@ gpg --verify out/SHA256SUMS.asc out/SHA256SUMS
   jq -r '"- \(.models | length) models with enough drive days"' "${json}"
   jq -r '"- Archives: \([.source.archives[].name] | join(", "))"' "${json}"
   echo
-  echo "\`report.md\` shows how each measure is spread per model, to check the decoding. \`SHA256SUMS\` is signed"
-  echo "with the release key D148923F974FD343564F8B04785AAE915321A4F0 (docs/signing-key.asc)."
+  echo "\`report.md\` shows how each measure is spread per model, to check the decoding. \`SHA512SUMS\` is signed"
+  echo "with the project's ML-DSA-87 release key (docs/signing-key.pem); see the README to verify a download."
   echo
   echo "Data source: Backblaze Drive Stats (https://www.backblaze.com/cloud-storage/resources/hard-drive-test-data)."
   echo "Backblaze's conditions apply to these files: cite Backblaze as the source if you use the data; you are solely"
@@ -54,5 +54,5 @@ gpg --verify out/SHA256SUMS.asc out/SHA256SUMS
 
 gh release create "${tag}" "${draft[@]}" --target "$(git rev-parse HEAD)" \
   --title "Drive stats to ${last_day}" --notes-file out/notes.md \
-  "${json}" out/report.md out/NOTICE.md out/SHA256SUMS out/SHA256SUMS.asc
+  "${json}" out/report.md out/NOTICE.md out/SHA512SUMS out/SHA512SUMS.sig
 echo "released ${tag}"

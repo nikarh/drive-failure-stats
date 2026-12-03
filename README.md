@@ -197,23 +197,27 @@ Each release is the data up to a quarter, tagged `data-<year>-q<quarter>`:
 | `drive-failure-stats.json` | The data |
 | `report.md` | Each measure's spread per model, for checking the decoding |
 | `NOTICE.md` | Where the data comes from and Backblaze's conditions for it |
-| `SHA256SUMS`, `SHA256SUMS.asc` | Checksums of the above and their detached GPG signature |
+| `SHA512SUMS`, `SHA512SUMS.sig` | SHA-512 checksums of the above and their ML-DSA-87 signature |
 
 The newest is always at
 `https://github.com/nikarh/drive-failure-stats/releases/latest/download/drive-failure-stats.json`.
 
 ### Verifying a download
 
+Releases are signed with **ML-DSA-87** (FIPS 204), a post-quantum signature from NSA's CNSA 2.0 suite, over SHA-512
+checksums. Checking it takes OpenSSL 3.5 or later (`openssl version`); GnuPG can't verify ML-DSA yet.
+
 ```sh
 base=https://github.com/nikarh/drive-failure-stats/releases/latest/download
-curl -fsSLO "$base/drive-failure-stats.json" -O "$base/SHA256SUMS" -O "$base/SHA256SUMS.asc"
-curl -fsSL https://raw.githubusercontent.com/nikarh/drive-failure-stats/main/docs/signing-key.asc | gpg --import
-gpg --verify SHA256SUMS.asc SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS
+curl -fsSLO "$base/drive-failure-stats.json" -O "$base/SHA512SUMS" -O "$base/SHA512SUMS.sig"
+curl -fsSLO https://raw.githubusercontent.com/nikarh/drive-failure-stats/main/docs/signing-key.pem
+openssl pkeyutl -verify -pubin -inkey signing-key.pem -rawin -in SHA512SUMS -sigfile SHA512SUMS.sig
+sha512sum --check --ignore-missing SHA512SUMS
 ```
 
-The signing key is "drive-failure-stats releases", `D148923F974FD343564F8B04785AAE915321A4F0` (ed25519, expires
-2029-12-02).
+The public key is `docs/signing-key.pem`. Its fingerprint, the SHA-384 of its DER encoding
+(`openssl pkey -pubin -in signing-key.pem -outform DER | sha384sum`), is
+`81c01de19590cb222deed220b88ed9c01c02b52628a80ab49517a0bbaf83e2bee7c59251908d3dab258cabff72852d41`.
 
 ### Making one, each quarter
 
@@ -228,7 +232,8 @@ mise run release
 ```
 
 `scripts/release.sh` downloads only the new archive, builds the JSON and the report, signs the checksums with the
-release key (its passphrase from the desktop's secret store) and creates the release with `gh`. It refuses when the
+release key (`~/.local/share/drive-failure-stats/release-ml-dsa-87.key.pem`, or `$DRIVE_FAILURE_STATS_KEY`,
+encrypted with a passphrase from the desktop's secret store) and creates the release with `gh`. It refuses when the
 newest quarter is released already. Close the issue afterwards.
 
 The data is never built in CI: that would download all 37 GB from Backblaze on every run.
