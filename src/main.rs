@@ -32,7 +32,7 @@ Usage:
   drive-failure-stats --version
 
 Options:
-  --cache <dir>           The archives [default: $XDG_CACHE_HOME/drive-failure-stats]
+  --cache <dir>           The archives [default: cache, in the current directory]
   --out <file>            The JSON [default: drive-failure-stats.json]
   --report <file>         Also a Markdown report of each measure's spread per model
   --archives <names>      Only these, comma-separated (data_2015,data_Q3_2026) [default: all published]
@@ -59,15 +59,6 @@ struct Args {
     jobs: usize,
     min_drive_days: u64,
     pretty: bool,
-}
-
-fn default_cache() -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".cache")))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("drive-failure-stats")
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
@@ -106,7 +97,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         cache: args
             .opt_value_from_str("--cache")
             .map_err(e)?
-            .unwrap_or_else(default_cache),
+            .unwrap_or_else(|| PathBuf::from("cache")),
         out: args
             .opt_value_from_str("--out")
             .map_err(e)?
