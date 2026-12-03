@@ -249,10 +249,12 @@ Then, on a clean, pushed `main` of a checkout whose `cache/` holds the earlier a
 mise run release
 ```
 
-`scripts/release.sh` downloads only the new archive, builds the JSON and the report, signs the checksums with both
-release keys (the ML-DSA key in `~/.local/share/drive-failure-stats/release-ml-dsa-87.key.pem`, or
-`$DRIVE_FAILURE_STATS_KEY`, the GPG key in your keyring; both passphrases from the desktop's secret store) and
-creates the release with `gh`. It refuses when the newest quarter is released already. Close the issue afterwards.
+`scripts/release.sh` downloads only the new archive and stops there when its quarter is released already. Then it
+builds the JSON and the report, signs the checksums with both release keys (the ML-DSA key in
+`~/.local/share/drive-failure-stats/release-ml-dsa-87.key.pem`, or `$DRIVE_FAILURE_STATS_KEY`, the GPG key in your
+keyring; both passphrases from the desktop's secret store) and creates the release with `gh`. When publishing fails,
+run it again: it reuses the build and the signatures in `out/` when they come from the same commit and archives
+(`--rebuild` builds anew). Close the issue afterwards.
 
 The data is never built in CI: that would download all 37 GB from Backblaze on every run.
 
